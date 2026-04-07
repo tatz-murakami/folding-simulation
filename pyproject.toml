@@ -1,0 +1,23 @@
+[project]
+name = "folding-simulation"
+version = "0.1.0"
+description = "Cortical folding simulation reproducing Tallinen et al. (2014) with URG model extension"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "scipy",
+    "numba",
+    "gmsh",
+    "pyvista",
+    "matplotlib",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "jupyter",
+    "ipykernel",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

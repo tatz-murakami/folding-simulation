@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+*.egg-info/
+dist/
+build/
+
+# uv
+.venv/
+.uv/
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb_checkpoints
+
+# Mesh output (generated files; source .geo scripts are tracked)
+mesh/*.msh
+mesh/*.vtk
+mesh/*.vtu
+
+# Simulation output
+output/
+results/
+*.npz
+*.npy
+
+# Visualization
+*.vtp
+*.pvd
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
