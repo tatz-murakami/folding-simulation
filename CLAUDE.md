@@ -106,14 +106,21 @@ model, enabling protomap-driven prediction of sulcus/gyrus positions.
 ```
 folding_simulation/
 ├── CLAUDE.md
-├── mesh/               # Gmsh scripts and generated meshes
-├── src/
-│   ├── material.py     # Neo-Hookean constitutive model
-│   ├── growth.py       # Growth tensor F_g
-│   ├── solver.py       # FEniCSx FEM solver, incremental loading loop
+├── pyproject.toml
+├── mesh/
+│   └── annulus_2d.py   # Gmsh mesh generation for 2D annular bilayer
+├── scripts/
+│   └── run_phase1.py   # Top-level simulation script for Phase 1
+├── src/folding_simulation/
+│   ├── material.py     # Neo-Hookean constitutive model (stress + tangent)
+│   ├── growth.py       # Growth tensor F_g (uniform Tallinen; extensible for URG)
+│   ├── fem.py          # FEM assembly: residual and stiffness matrix
+│   ├── solver.py       # Newton-Raphson + incremental loading loop
 │   └── postprocess.py  # GI computation, visualization
 ├── notebooks/          # Exploratory analysis and validation
-└── tests/              # Unit tests for material/growth modules
+└── tests/
+    ├── test_material.py
+    └── test_growth.py
 ```
 
 ## Key Parameters (Tallinen 2014)
