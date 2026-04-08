@@ -10,6 +10,7 @@ dependencies = [
     "gmsh",
     "pyvista",
     "matplotlib",
+    "pypardiso>=0.4.7",
 ]
 
 [project.optional-dependencies]

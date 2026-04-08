@@ -14,18 +14,9 @@ Performance design
   changes). They are precomputed once by precompute_mesh_data() and reused.
 - F_g_inv is also precomputed once per growth step (g_field changes between
   steps but not between Newton iterations within a step).
-- min_jacobian() is fully vectorized — no Python loop.
-- K_e assembly uses a single einsum instead of a 4x4 Python loop.
-- The remaining Python loop over elements in assemble() is the dominant cost.
-  See SPEEDUP NOTE below for the Numba path.
-
-SPEEDUP NOTE
-------------
-The element loop in assemble() is the bottleneck (~2s per call for ~8k elements).
-The next step is to JIT-compile it with Numba. The element kernel
-(element_residual_stiffness) is written to be Numba-compatible (no Python objects).
-To activate Numba: pip install numba, then apply @numba.njit to the kernel
-and the loop. This gives ~20-50x speedup.
+- assemble() and min_jacobian() use Numba parallel element loops (prange).
+  Each element's 3x3 kernel fits in L1 cache — this is faster than batch
+  NumPy einsum which materializes large (n_elems,3,3,3,3) intermediates.
 
 Indexing: dof(node a, direction i) = 3*a + i
 """
@@ -215,7 +206,7 @@ def min_jacobian(
     normals: np.ndarray | None = None,
 ) -> float:
     """
-    Minimum det(F_e) over all elements — Numba JIT compiled.
+    Minimum det(F_e) over all elements — fully vectorized.
 
     Parameters
     ----------
@@ -315,7 +306,7 @@ def assemble(
     if not ok_all.all():
         raise ValueError("Element inversion detected during assembly (det(F_e) <= 0).")
 
-    # Scatter per-element residuals into global R (safe after parallel loop)
+    # Scatter per-element residuals into global R
     np.add.at(R, dofs_all.ravel(), R_all.ravel())
 
     K = coo_matrix((vals, (rows, cols)), shape=(n_dof, n_dof)).tocsr()

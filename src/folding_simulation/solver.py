@@ -15,7 +15,7 @@ increment is halved and retried up to max_step_halvings times.
 """
 
 import numpy as np
-from scipy.sparse.linalg import spsolve
+from pypardiso import spsolve
 from .fem import assemble, min_jacobian, precompute_mesh_data, precompute_growth_inv
 
 
