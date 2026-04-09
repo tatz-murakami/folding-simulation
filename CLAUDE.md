@@ -59,28 +59,58 @@ It was rejected because:
 ## Phased Implementation Plan
 
 ### Phase 1 — 2D Bilayer Buckling (validation)
-Goal: observe spontaneous buckling in a simple 2D annular geometry.
+Goal: observe spontaneous buckling reproducing Tallinen 2014 Fig. 2A/2B.
 
-- [ ] Set up FEniCSx environment
-- [ ] Create 2D annular mesh (cortex = outer ring, core = inner disk) with Gmsh
-- [ ] Implement Neo-Hookean hyperelastic material in FEniCSx
-- [ ] Implement tangential growth tensor F_g
-- [ ] Incremental loading: ramp `g` from 1.0 to 1.5 in small steps
-- [ ] Newton-Raphson solve at each step
-- [ ] Visualize deformed mesh (PyVista or Matplotlib)
+**Infrastructure (done):**
+- [x] Custom FEM in NumPy/SciPy/Numba (no FEniCSx)
+- [x] Neo-Hookean material (Eq. 1): W = μ/2·[Tr(FFᵀJ^{-2/3})-3] + K/2·(J-1)²
+- [x] Tangential growth tensor F_g = g·I + (1-g)·n̂⊗n̂ (Eq. 4)
+- [x] Multiplicative decomposition F_e = F · G⁻¹ (Eq. 3)
+- [x] Incremental loading with adaptive step halving
+- [x] Newton-Raphson solver (implicit; differs from Tallinen — see note below)
+- [x] Visualization of deformed mesh
+- [x] GI computation (fixed: reference-angle sort, z=0 layer only)
+- [x] Numba parallel assembly (~45x speedup)
+- [x] pypardiso sparse solver
+- [x] Profiled: boundary_conds was bottleneck (2s→33ms), now balanced
+
+**Physics corrections (done):**
+- [x] Fix stiffness: set μ_gray = μ_white (equal moduli — Tallinen's key assumption)
+- [x] Fix growth profile: sigmoid g(y) = 1 + α/(1 + exp(10·(y/T - 1))) implemented
+- [x] Fix surface normals: true pial surface outward normal per element
+- [x] Fix 2D geometry: native 2D CST rect mesh (150×600 nodes, correct BCs)
+- [x] Solver: explicit dynamic relaxation (Tallinen Eqs. 6–7), physics-derived Δt/m/γ
+- [x] Self-contact: lateral boundary projection (pial nodes projected back to x=0)
+- [x] Perturbation: random spatial noise in g field (not cosine mode)
+- [x] Material model: corrected to Tallinen Eq. 1 volumetric-deviatoric split
+      W = μ/2·(I₁·J^{-2/3}-3) + K/2·(J-1)²
+
+**Still different from Tallinen / not done:**
+- [ ] DR not converging: rel_res ~0.4 after 10,000 iterations at g=1.005 — solver
+      is not equilibrating; root cause unknown (damping, dt, or reference residual issue)
+- [ ] Domain width optimization: Tallinen sweeps aspect ratio at each g step to find
+      energy-minimizing width; we use a fixed width (T) — approximation
+- [ ] Self-contact penalty: Tallinen uses penalty energy 4Ka²(h-d)²/h for node-face
+      separation d < h=a/3; we use a simpler unilateral boundary projection instead
 - [ ] Verify fold wavelength matches analytical prediction:
-  `λ ≈ 2πt (μ_cortex / 3μ_core)^(1/3)`
+      λ ≈ 2πt (μ_cortex / 3μ_core)^(1/3) — only valid for μ_cortex >> μ_core case
 
-### Phase 2 — 3D Ellipsoidal Brain
-Goal: reproduce qualitative folding patterns from Tallinen 2014 Fig. 2.
+### Phase 2 — 3D Spherical/Ellipsoidal Brain
+Goal: reproduce qualitative folding patterns from Tallinen 2014 Fig. 3/4.
 
-- [ ] Create 3D ellipsoidal bilayer mesh with Gmsh
-- [ ] Port Phase 1 solver to 3D (tetrahedral elements)
-- [ ] Tune material parameters to match paper (μ_cortex/μ_core ≈ 30, ν ≈ 0.45)
+- [ ] Create 3D thick spherical shell mesh: outer radius R, inner radius R/2
+      - Small brains: full shell, irregular tetrahedral mesh
+      - Large brains: patch with periodic BCs, ≥8 element layers through cortex
+- [ ] Equal shear modulus μ for cortex and white matter (K=5μ, ν≈0.4 in 3D)
+- [ ] Implement sigmoid growth profile g(y) with transversely isotropic area expansion g²
+- [ ] True surface normals for growth tensor
+- [ ] Self-contact
+- [ ] Clamp inner surface (r = R/2)
+- [ ] Random perturbation in g field to break symmetry
 - [ ] Ramp growth, visualize 3D folding
-- [ ] Compute Gyrification Index (GI) and compare to paper
+- [ ] Compute GI and compare to paper (target GI≈2.8 for R/T=20, g²=5)
 - [ ] (Optional) Compute shape index and rescaled mean curvature for richer
-  quantitative validation — see Heuer et al. (2025) eLife 107138
+      quantitative validation — see Heuer et al. (2025) eLife 107138
 
 ### Phase 3 — URG Model Integration
 Goal: replace Tallinen's uniform growth law with the biologically grounded URG
@@ -123,15 +153,119 @@ folding_simulation/
     └── test_growth.py
 ```
 
-## Key Parameters (Tallinen 2014)
+## Tallinen 2014 — Exact Model Specification
 
-| Parameter | Symbol | Value |
-|---|---|---|
-| Cortex shear modulus | μ_c | ~1 (normalized) |
-| Core shear modulus | μ_s | ~0.03 (ratio ~30:1) |
-| Poisson ratio (both) | ν | ~0.45 (nearly incompressible) |
-| Cortex thickness | t | ~1/10 of brain radius |
-| Max growth factor | g | ~1.4–1.6 |
+This section records every implementation detail from the paper that affects
+our reproduction. **Do not deviate from these without explicit justification.**
+
+### Material Model (Eq. 1)
+
+Neo-Hookean strain energy density:
+```
+W = (μ/2) * [Tr(F Fᵀ J^{-2/3}) - 3] + (K/2) * (J - 1)²
+```
+where J = det(F).
+
+- **2D**: K = 10³ μ → nearly incompressible (ν ≈ 0.4995)
+- **3D**: K = 5μ → modest compressibility (ν ≈ 0.4)
+- **Shear modulus**: gray matter and white matter have the **same** μ.
+  This is the key physical insight of the paper — equal stiffness leads
+  to sulcification (cusped folds), NOT wrinkling (sinusoidal folds).
+  Our current implementation with μ_cortex ≠ μ_core is WRONG for reproducing
+  Tallinen. Equal moduli must be used.
+
+### Growth Tensor (Eqs. 2, 4)
+
+Growth tensor (Eq. 4):
+```
+G = g·I + (1 - g)·n̂_s ⊗ n̂_s
+```
+where n̂_s is the outward surface normal. This is tangential growth —
+grows in both tangential directions, does NOT grow in the normal direction.
+
+Growth factor profile (Eq. 2) — a sigmoid in depth from the pial surface:
+```
+g(y) = 1 + α / (1 + exp(10·(y/T - 1)))
+```
+where:
+- `y` = distance from the **pial (top) surface** in reference coordinates
+- `T` = undeformed cortical thickness
+- `α` = magnitude of expansion; g ≡ 1 + α at pial surface (y=0), g → 1 deep in white matter
+- The factor 10 makes the sigmoid fairly sharp (transitions over ~20% of T)
+
+**This is NOT a sharp binary step.** Our current binary cortex_mask
+implementation is wrong — elements near the interface should receive
+intermediate g values from this sigmoid formula.
+
+The deformation gradient decomposition (Eq. 3):
+```
+A = [x₁, x₂, x₃] = F · G · Â
+```
+where Â is the reference configuration matrix of a tetrahedron.
+Equivalently: F_elastic = A · (G · Â)⁻¹, i.e., **F_e = F · G⁻¹**.
+
+This matches our implementation: `F_e = F @ F_g_inv`.
+
+### Surface Normal
+
+n̂_s is the **true outward normal to the pial surface** at each element,
+NOT the radial direction from the origin. For non-spherical geometries
+(egg shape, ellipsoid) these differ. Our current `normals` computed as
+radial vectors from centroid are wrong for the egg mesh.
+
+### Solver
+
+- **Explicit solver** for quasistatic equilibration (NOT Newton-Raphson).
+  Tallinen uses an explicit dynamic relaxation / energy minimization approach,
+  not an implicit Newton-Raphson solver. This is a significant difference.
+- **Self-contact**: implemented via a penalty energy preventing surface nodes
+  from penetrating element faces. Contact offset h = a/3 where a is mesh spacing.
+  Penalty energy: 4Ka²(h - d)² / h when separation d < h.
+- **Perturbation**: random spatial variations in growth field to break symmetry.
+  For irregular meshes the mesh itself provides sufficient randomness.
+
+### 2D Geometry
+
+- Rectangular domain: gray matter on top, white matter below
+- 150 × 600 nodes (width × depth)
+- Plane-strain triangle elements (crossed triangles = 2 triangles per rectangle)
+- Domain width = T (gray matter thickness); depth = 10T
+- Top surface: **free**
+- Lateral sides: **symmetric boundary conditions**
+- Only half a sulcus/gyrus simulated (symmetry)
+- Sulcus initiated by a downward force at a surface boundary node (removed after)
+- NOT an annular geometry — Tallinen 2D is a flat rectangular strip
+
+### 3D Geometry
+
+- Thick spherical shell: outer radius R, inner radius Rᵢ = R/2
+- Small brains: full spherical shell, irregular tetrahedral mesh (~2×10⁶ nodes)
+- Large brains: patch of spherical shell, regular cubical mesh (320×320×80 nodes)
+- Inner surface: **clamped** (all DOFs fixed)
+- Large brain patches: **periodic boundary conditions** along edges
+- Mesh density: ≥ 8 element layers through cortical thickness
+
+### Key Parameters
+
+| Parameter | Symbol | Value (2D) | Value (3D) |
+|---|---|---|---|
+| Gray matter shear modulus | μ | 1 (normalized) | 1 (normalized) |
+| White matter shear modulus | μ | **same as gray** | **same as gray** |
+| Bulk modulus | K | 10³μ (ν≈0.4995) | 5μ (ν≈0.4) |
+| Cortex thickness | T | — | ~R/10 to R/20 |
+| Inner radius | Rᵢ | — | R/2 |
+| Max growth factor | g = 1+α | ~1.3–2.25 | ~√5 ≈ 2.24 |
+| Sigmoid steepness | 10 in exp | fixed | fixed |
+
+### What We Currently Have Wrong
+
+1. **Stiffness ratio**: we use μ_cortex/μ_core ≈ 30. Tallinen uses μ_cortex = μ_core.
+2. **Growth profile**: we use a binary step (cortex_mask). Tallinen uses a sigmoid g(y).
+3. **Surface normals**: we use radial vectors from origin. Tallinen uses true pial surface normals.
+4. **Solver**: we use implicit Newton-Raphson. Tallinen uses explicit dynamic relaxation.
+5. **2D geometry**: we use an annulus. Tallinen 2D uses a flat rectangle with symmetry BCs.
+6. **Self-contact**: not implemented. Tallinen includes it.
+7. **Perturbation**: we use a mode-shaped cosine. Tallinen uses random noise (or relies on mesh irregularity).
 
 ## URG Model (Uniform Radial Growth)
 

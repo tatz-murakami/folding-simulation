@@ -29,6 +29,7 @@ where Js is the local surface area Jacobian.
 """
 
 import numpy as np
+from scipy.spatial import cKDTree
 
 _ez = np.array([0.0, 0.0, 1.0])
 _ezez = np.outer(_ez, _ez)
@@ -53,6 +54,85 @@ def surface_normal_2d(X: np.ndarray) -> np.ndarray:
     if norm < 1e-14:
         return np.array([1.0, 0.0, 0.0])
     return r / norm
+
+
+def sigmoid_growth_field(
+    nodes: np.ndarray,
+    elements: np.ndarray,
+    pial_xy: np.ndarray,
+    T_field: np.ndarray,
+    alpha: float,
+) -> np.ndarray:
+    """
+    Compute per-element growth factor using Tallinen's sigmoid profile (Eq. 2):
+
+        g(y) = 1 + alpha / (1 + exp(10 * (y/T - 1)))
+
+    where y is the distance from the pial surface to the element centroid
+    (in reference coordinates), and T is the local cortical thickness at
+    that pial location.
+
+    g ≈ 1 + alpha at the pial surface (y=0).
+    g ≈ 1          deep in white matter (y >> T).
+
+    Parameters
+    ----------
+    nodes    : (n_nodes, 3) reference coordinates
+    elements : (n_elems, 4) connectivity
+    pial_xy  : (N, 2) sampled pial surface points (x-y plane)
+    T_field  : (N,)   cortical thickness at each pial sample point
+    alpha    : growth magnitude (g_max - 1 at pial surface)
+
+    Returns
+    -------
+    g_field : (n_elems,) growth factor per element
+    """
+    centroids = nodes[elements].mean(axis=1)[:, :2]   # (n_elems, 2)
+
+    # Find nearest pial surface point for each element centroid
+    tree = cKDTree(pial_xy)
+    dists, idx = tree.query(centroids)
+
+    y = dists                   # distance from pial surface
+    T = T_field[idx]            # local cortical thickness at nearest pial point
+
+    g_field = 1.0 + alpha / (1.0 + np.exp(10.0 * (y / T - 1.0)))
+    return g_field
+
+
+def pial_normals_from_curve(
+    nodes: np.ndarray,
+    elements: np.ndarray,
+    pial_xy: np.ndarray,
+    pial_normals_xy: np.ndarray,
+) -> np.ndarray:
+    """
+    Assign each element the outward normal of the nearest pial surface point.
+
+    Replaces the radial-from-origin approximation used in precompute_mesh_data.
+    For non-circular geometries (egg, ellipse) this gives the correct growth
+    direction — tangential to the true pial surface.
+
+    Parameters
+    ----------
+    nodes           : (n_nodes, 3) reference coordinates
+    elements        : (n_elems, 4) connectivity
+    pial_xy         : (N, 2) sampled pial surface points
+    pial_normals_xy : (N, 2) outward unit normals at each pial sample point
+
+    Returns
+    -------
+    normals : (n_elems, 3) outward unit normals (z-component = 0)
+    """
+    centroids = nodes[elements].mean(axis=1)[:, :2]   # (n_elems, 2)
+
+    tree = cKDTree(pial_xy)
+    _, idx = tree.query(centroids)
+
+    n_xy = pial_normals_xy[idx]                       # (n_elems, 2)
+    normals = np.zeros((len(elements), 3))
+    normals[:, :2] = n_xy
+    return normals
 
 
 def growth_tensor_uniform(g: float, n: np.ndarray, plane_strain: bool = True) -> np.ndarray:

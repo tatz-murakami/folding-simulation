@@ -35,6 +35,7 @@ from . import kernels as _kernels   # triggers Numba JIT warmup at import
 def precompute_mesh_data(
     nodes: np.ndarray,
     elements: np.ndarray,
+    normals: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Precompute shape function gradients and normals for all elements.
@@ -46,43 +47,39 @@ def precompute_mesh_data(
     ----------
     nodes    : (n_nodes, 3) reference coordinates
     elements : (n_elems, 4) connectivity
+    normals  : (n_elems, 3) optional — outward unit normals per element.
+               If provided, used directly (correct for non-circular geometry).
+               If None, falls back to radial-from-origin (valid for annulus only).
 
     Returns
     -------
     dN_all   : (n_elems, 4, 3)  shape function gradients dN_a/dX_j
     vols     : (n_elems,)       element volumes
-    normals  : (n_elems, 3)     outward radial normal at element centroid
+    normals  : (n_elems, 3)     outward unit normal per element
     """
-    n_elems = elements.shape[0]
     X_all = nodes[elements]                          # (n_elems, 4, 3)
 
     # Edge vectors from node 0
-    e1 = X_all[:, 1] - X_all[:, 0]                  # (n_elems, 3)
+    e1 = X_all[:, 1] - X_all[:, 0]
     e2 = X_all[:, 2] - X_all[:, 0]
     e3 = X_all[:, 3] - X_all[:, 0]
 
-    # Jacobian matrix per element: (n_elems, 3, 3) with edges as columns
     J = np.stack([e1, e2, e3], axis=2)
-    detJ = np.linalg.det(J)                          # (n_elems,)
-    vols = np.abs(detJ) / 6.0                        # (n_elems,)
+    detJ = np.linalg.det(J)
+    vols = np.abs(detJ) / 6.0
 
-    J_inv = np.linalg.inv(J)                         # (n_elems, 3, 3)
-
-    # Shape gradients for nodes 1,2,3:
-    #   dN_a/dX_i = J_inv[e, a, i]  (a=0,1,2 maps to nodes 1,2,3)
-    # Derivation: N_{a+1}(X) = xi_{a+1}(X), so dN_{a+1}/dX_i = d xi_{a+1}/dX_i = J_inv[a, i].
-    # The einsum 'eij,aj->eai' incorrectly gave J_inv[e, i, a] (transposed).
+    J_inv = np.linalg.inv(J)
     dN_global = J_inv                                        # (n_elems, 3, 3)
     dN0 = -dN_global.sum(axis=1, keepdims=True)             # (n_elems, 1, 3)
     dN_all = np.concatenate([dN0, dN_global], axis=1)       # (n_elems, 4, 3)
 
-    # Outward surface normal at centroid (radial direction for annulus)
-    centroids = X_all.mean(axis=1)                   # (n_elems, 3)
-    r_vec = centroids.copy()
-    r_vec[:, 2] = 0.0                                # project to x-y plane
-    r_norm = np.linalg.norm(r_vec, axis=1, keepdims=True)
-    r_norm = np.where(r_norm < 1e-14, 1.0, r_norm)
-    normals = r_vec / r_norm                         # (n_elems, 3)
+    if normals is None:
+        # Fallback: radial direction from origin (correct for circular annulus only)
+        centroids = X_all.mean(axis=1)
+        r_vec = centroids.copy(); r_vec[:, 2] = 0.0
+        r_norm = np.linalg.norm(r_vec, axis=1, keepdims=True)
+        r_norm = np.where(r_norm < 1e-14, 1.0, r_norm)
+        normals = r_vec / r_norm
 
     return dN_all, vols, normals
 
@@ -230,6 +227,265 @@ def min_jacobian(
     u_mat = np.ascontiguousarray(u.reshape(-1, 3))
     elems_i32 = np.ascontiguousarray(elements, dtype=np.int32)
     return float(_kernels.min_jacobian_loop(elems_i32, u_mat, dN_all, F_g_inv_all))
+
+
+# ---------------------------------------------------------------------------
+# CST (2D triangle) precompute and residual assembly
+# ---------------------------------------------------------------------------
+
+def precompute_mesh_data_cst(
+    nodes_2d: np.ndarray,
+    elements: np.ndarray,
+    normals: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Precompute shape function gradients and areas for CST elements.
+
+    Analogous to precompute_mesh_data for tetrahedra.
+
+    Parameters
+    ----------
+    nodes_2d : (n_nodes, 2) 2D reference coordinates
+    elements : (n_elems, 3) triangle connectivity
+    normals  : (n_elems, 3) optional 3D outward normals per element.
+               If None, defaults to [0, 1, 0] (upward — correct for rect domain).
+
+    Returns
+    -------
+    dN_all  : (n_elems, 3, 2)  shape function gradients dN_a/dX_j
+    areas   : (n_elems,)       element areas
+    normals : (n_elems, 3)     outward unit normals (3D, for growth tensor)
+    """
+    X_all = nodes_2d[elements]                       # (n_elems, 3, 2)
+    e1 = X_all[:, 1] - X_all[:, 0]                  # (n_elems, 2)
+    e2 = X_all[:, 2] - X_all[:, 0]                  # (n_elems, 2)
+
+    # 2D Jacobian: J[e] = [[e1x, e1y], [e2x, e2y]]
+    J = np.stack([e1, e2], axis=1)                   # (n_elems, 2, 2)
+    detJ = J[:, 0, 0] * J[:, 1, 1] - J[:, 0, 1] * J[:, 1, 0]
+    areas = np.abs(detJ) / 2.0
+
+    J_inv = np.linalg.inv(J)                         # (n_elems, 2, 2)
+    # dN for nodes 1,2: J_inv rows; dN for node 0: negated sum
+    dN_12 = J_inv                                    # (n_elems, 2, 2)
+    dN_0  = -dN_12.sum(axis=1, keepdims=True)        # (n_elems, 1, 2)
+    dN_all = np.concatenate([dN_0, dN_12], axis=1)  # (n_elems, 3, 2)
+
+    if normals is None:
+        normals = np.zeros((len(elements), 3))
+        normals[:, 1] = 1.0   # upward = [0,1,0] for rect domain
+
+    return dN_all, areas, normals
+
+
+def assemble_residual_cst(
+    nodes_2d: np.ndarray,
+    elements: np.ndarray,
+    u: np.ndarray,
+    mu_field: np.ndarray,
+    lam_field: np.ndarray,
+    dN_all: np.ndarray,
+    areas: np.ndarray,
+    F_g_inv_all: np.ndarray,
+    _buffers: dict | None = None,
+) -> np.ndarray:
+    """
+    Assemble global residual for CST elements (2 DOFs per node).
+
+    Parameters
+    ----------
+    nodes_2d    : (n_nodes, 2)
+    elements    : (n_elems, 3)
+    u           : (2*n_nodes,)    flattened displacement
+    mu_field    : (n_elems,)
+    lam_field   : (n_elems,)
+    dN_all      : (n_elems, 3, 2) precomputed shape gradients
+    areas       : (n_elems,)      precomputed areas
+    F_g_inv_all : (n_elems, 3, 3) precomputed inv(F_g)
+    _buffers    : optional dict with pre-allocated arrays {'R_all', 'ok_all',
+                  'dofs_all', 'R_global'} to avoid per-call allocation overhead.
+                  Created by make_cst_buffers(). If None, arrays are allocated here.
+
+    Returns
+    -------
+    R : (2*n_nodes,) global residual
+    """
+    n_nodes  = nodes_2d.shape[0]
+    n_elems  = elements.shape[0]
+
+    if _buffers is not None:
+        R_all    = _buffers['R_all']
+        dofs_all = _buffers['dofs_all']
+        ok_all   = _buffers['ok_all']
+        R        = _buffers['R_global']
+        R[:] = 0.0
+        ok_all[:] = True
+    else:
+        R_all    = np.zeros((n_elems, 6))
+        dofs_all = _kernels.precompute_dofs_cst(
+            np.ascontiguousarray(elements, dtype=np.int32), n_nodes)
+        ok_all   = np.ones(n_elems, dtype=np.bool_)
+        R        = np.zeros(2 * n_nodes)
+
+    u_mat    = u.reshape(n_nodes, 2)
+
+    _kernels.residual_cst_fast(
+        np.ascontiguousarray(elements, dtype=np.int32),
+        np.ascontiguousarray(u_mat),
+        np.ascontiguousarray(mu_field),
+        np.ascontiguousarray(lam_field),
+        np.ascontiguousarray(dN_all),
+        np.ascontiguousarray(areas),
+        np.ascontiguousarray(F_g_inv_all),
+        R_all, dofs_all, ok_all,
+    )
+    if not ok_all.all():
+        raise ValueError("Element inversion detected in CST residual assembly.")
+
+    _kernels.scatter_cst(R_all, dofs_all, R)
+    return R
+
+
+def compute_strain_energy_cst(
+    nodes_2d: np.ndarray,
+    elements: np.ndarray,
+    u: np.ndarray,
+    mu_field: np.ndarray,
+    lam_field: np.ndarray,
+    dN_all: np.ndarray,
+    areas: np.ndarray,
+    F_g_inv_all: np.ndarray,
+) -> float:
+    """
+    Total elastic strain energy for the CST mesh at displacement u.
+
+    Used by domain width optimization to find the energy-minimising aspect ratio.
+
+    Parameters
+    ----------
+    nodes_2d    : (n_nodes, 2)
+    elements    : (n_elems, 3)
+    u           : (2*n_nodes,) flattened displacement
+    mu_field    : (n_elems,)
+    lam_field   : (n_elems,)
+    dN_all      : (n_elems, 3, 2) shape function gradients
+    areas       : (n_elems,)      element areas
+    F_g_inv_all : (n_elems, 3, 3) inverse growth tensors
+
+    Returns
+    -------
+    E : float  total strain energy
+    """
+    u_mat = np.ascontiguousarray(u.reshape(nodes_2d.shape[0], 2))
+    return float(_kernels.energy_loop_cst(
+        np.ascontiguousarray(elements, dtype=np.int32),
+        u_mat,
+        np.ascontiguousarray(mu_field),
+        np.ascontiguousarray(lam_field),
+        np.ascontiguousarray(dN_all),
+        np.ascontiguousarray(areas),
+        np.ascontiguousarray(F_g_inv_all),
+    ))
+
+
+def make_cst_buffers(
+    n_elems: int,
+    n_nodes: int,
+    elements: np.ndarray,
+    mu_field: np.ndarray | None = None,
+    lam_field: np.ndarray | None = None,
+    dN_all: np.ndarray | None = None,
+    areas: np.ndarray | None = None,
+) -> dict:
+    """
+    Pre-allocate reusable buffers for assemble_residual_cst / the explicit DR loop.
+
+    Pass mu_field, lam_field, dN_all, areas to also pre-convert static arrays to
+    contiguous float64 — avoids 7 ascontiguousarray calls per DR iteration.
+    """
+    elems_i32 = np.ascontiguousarray(elements, dtype=np.int32)
+    bufs = {
+        'R_all':    np.zeros((n_elems, 6)),
+        'dofs_all': _kernels.precompute_dofs_cst(elems_i32, n_nodes),
+        'ok_all':   np.ones(n_elems, dtype=np.bool_),
+        'R_global': np.zeros(2 * n_nodes),
+        'elements': elems_i32,
+    }
+    if mu_field  is not None: bufs['mu']   = np.ascontiguousarray(mu_field)
+    if lam_field is not None: bufs['lam']  = np.ascontiguousarray(lam_field)
+    if dN_all    is not None: bufs['dN']   = np.ascontiguousarray(dN_all)
+    if areas     is not None: bufs['areas']= np.ascontiguousarray(areas)
+    return bufs
+
+
+# ---------------------------------------------------------------------------
+# Residual-only assembly — for explicit solver (no stiffness matrix)
+# ---------------------------------------------------------------------------
+
+def assemble_residual(
+    nodes: np.ndarray,
+    elements: np.ndarray,
+    u: np.ndarray,
+    mu_field: np.ndarray,
+    lam_field: np.ndarray,
+    dN_all: np.ndarray | None = None,
+    vols: np.ndarray | None = None,
+    F_g_inv_all: np.ndarray | None = None,
+    normals: np.ndarray | None = None,
+) -> np.ndarray:
+    """
+    Assemble global residual vector only (no stiffness matrix).
+
+    ~3–4× cheaper per call than assemble() because the element tangent A
+    is never computed. Used by the explicit dynamic relaxation solver.
+
+    Parameters
+    ----------
+    nodes, elements, u, mu_field, lam_field : as in assemble()
+    dN_all      : (n_elems, 4, 3)  precomputed shape gradients
+    vols        : (n_elems,)       precomputed volumes
+    F_g_inv_all : (n_elems, 3, 3)  precomputed inv(F_g)
+    normals     : (n_elems, 3)     precomputed normals (used only when recomputing
+                                   F_g_inv_all from scratch — rarely needed)
+
+    Returns
+    -------
+    R : (n_dof,) global residual
+    """
+    n_nodes = nodes.shape[0]
+    n_dof = n_nodes * 3
+    n_elems = elements.shape[0]
+    dof_per_elem = 12
+
+    if dN_all is None or vols is None or normals is None:
+        dN_all, vols, normals = precompute_mesh_data(nodes, elements)
+    if F_g_inv_all is None:
+        raise ValueError("F_g_inv_all must be provided (precomputed per load step).")
+
+    R_all    = np.zeros((n_elems, dof_per_elem))
+    dofs_all = np.zeros((n_elems, dof_per_elem), dtype=np.int32)
+    ok_all   = np.ones(n_elems, dtype=np.bool_)
+
+    u_mat     = np.ascontiguousarray(u.reshape(n_nodes, 3))
+    elems_i32 = np.ascontiguousarray(elements, dtype=np.int32)
+    dN_c      = np.ascontiguousarray(dN_all)
+    Fginv_c   = np.ascontiguousarray(F_g_inv_all)
+    vols_c    = np.ascontiguousarray(vols)
+    mu_c      = np.ascontiguousarray(mu_field)
+    lam_c     = np.ascontiguousarray(lam_field)
+
+    _kernels.residual_only_loop(
+        elems_i32, u_mat,
+        mu_c, lam_c,
+        dN_c, vols_c, Fginv_c,
+        R_all, dofs_all, ok_all,
+    )
+    if not ok_all.all():
+        raise ValueError("Element inversion detected during residual assembly.")
+
+    R = np.zeros(n_dof)
+    np.add.at(R, dofs_all.ravel(), R_all.ravel())
+    return R
 
 
 # ---------------------------------------------------------------------------

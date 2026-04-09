@@ -17,16 +17,19 @@ def deformed_nodes(nodes: np.ndarray, u: np.ndarray) -> np.ndarray:
     """
     Return deformed nodal positions x = X + u.
 
+    Works for both 2D CST (nodes (n,2), u (2n,)) and 3D tet (nodes (n,3), u (3n,)).
+
     Parameters
     ----------
-    nodes : (n_nodes, 3) reference coordinates
-    u     : (n_nodes * 3,) flattened displacement
+    nodes : (n_nodes, 2) or (n_nodes, 3) reference coordinates
+    u     : (n_nodes * dof_per_node,) flattened displacement
 
     Returns
     -------
-    x : (n_nodes, 3) deformed coordinates
+    x : same shape as nodes
     """
-    return nodes + u.reshape(-1, 3)
+    dof_per_node = nodes.shape[1]
+    return nodes + u.reshape(-1, dof_per_node)
 
 
 def plot_2d(
@@ -80,6 +83,111 @@ def plot_2d(
     handles, labels = ax.get_legend_handles_labels()
     by_label = dict(zip(labels, handles))
     ax.legend(by_label.values(), by_label.keys(), loc='upper right')
+    return ax
+
+
+def plot_2d_fast(
+    nodes: np.ndarray,
+    elements: np.ndarray,
+    u: np.ndarray,
+    cortex_mask: np.ndarray,
+    title: str = "",
+    ax: plt.Axes | None = None,
+    quads: np.ndarray | None = None,
+    quad_cortex_mask: np.ndarray | None = None,
+    quad_spacing: float | None = None,
+) -> plt.Axes:
+    """
+    Fast deformed-mesh plot using PolyCollection (quads for CST, tripcolor for tet).
+
+    Handles both mesh types automatically:
+    - 2D CST with quads: pass quads=(n_quads,4) and quad_cortex_mask from
+      rect_2d.quad_connectivity_cst() to render native quad cells.
+    - 3D tet slab: extracts z=0 triangular faces, renders with tripcolor.
+
+    quad_spacing : physical size of displayed grid cells (in mesh units). Computes
+                   separate strides for x and y so cells appear square regardless of
+                   mesh aspect ratio. If None, all quads are used for edges too.
+
+    ~100–1000× faster than plot_2d for large meshes.
+    """
+    import matplotlib.colors as mcolors
+    from matplotlib.patches import Patch
+    from matplotlib.collections import PolyCollection
+
+    x = deformed_nodes(nodes, u)
+
+    if ax is None:
+        fig, ax = plt.subplots(figsize=(7, 7))
+
+    colors = np.array(['#5b9bd5', '#e07b54'])   # core=blue, cortex=orange
+
+    if quads is not None:
+        # ---- Native quad cells provided directly ----
+        mask = quad_cortex_mask if quad_cortex_mask is not None else cortex_mask
+
+        # All quads: filled colors, no edges
+        verts_all = x[quads]
+        face_colors = colors[mask.astype(int)]
+        col_fill = PolyCollection(verts_all, facecolors=face_colors, edgecolors='none', alpha=0.85)
+        ax.add_collection(col_fill)
+        ax.update_datalim(verts_all.reshape(-1, 2))   # PolyCollection doesn't auto-update limits
+
+        # Downsampled quads: edges only, no fill
+        if quad_spacing is not None:
+            # Infer grid dimensions from quad ordering (row-major: iy outer, ix inner)
+            n_quads = len(quads)
+            ref_x = nodes[quads[:, 0], 0]   # reference x of bottom-left node (undeformed)
+            ref_y = nodes[quads[:, 0], 1]   # reference y of bottom-left node
+            nx_inferred = len(np.unique(np.round(ref_x, 10)))
+            ny_inferred = n_quads // nx_inferred
+            dx = (ref_x.max() - ref_x.min()) / max(nx_inferred - 1, 1)
+            dy = (ref_y.max() - ref_y.min()) / max(ny_inferred - 1, 1)
+            sx = max(1, round(quad_spacing / dx))
+            sy = max(1, round(quad_spacing / dy))
+            idx = np.arange(n_quads).reshape(ny_inferred, nx_inferred)
+            idx = idx[::sy, ::sx].ravel()
+            verts_lines = x[quads[idx]]
+        else:
+            verts_lines = verts_all
+        col_lines = PolyCollection(verts_lines, facecolors='none', edgecolors='k', linewidths=0.3)
+        ax.add_collection(col_lines)
+
+    elif nodes.shape[1] == 2 and elements.shape[1] == 3:
+        # ---- Fallback: CST triangles shown as-is ----
+        xy = x[:, :2]
+        cmap = mcolors.ListedColormap(['#5b9bd5', '#e07b54'])
+        triang = mtri.Triangulation(xy[:, 0], xy[:, 1], elements)
+        ax.tripcolor(triang, facecolors=cortex_mask.astype(float), cmap=cmap,
+                     vmin=0, vmax=1, edgecolors='none', alpha=0.85)
+
+    else:
+        # ---- 3D tet slab: extract z=0 triangular base faces ----
+        cmap = mcolors.ListedColormap(['#5b9bd5', '#e07b54'])
+        z_min = nodes[:, 2].min()
+        is_z0 = np.abs(nodes[:, 2] - z_min) < 1e-10       # (n_nodes,) bool
+        z0_global = np.where(is_z0)[0]
+        global_to_z0 = np.full(len(nodes), -1, dtype=np.int32)
+        global_to_z0[z0_global] = np.arange(len(z0_global), dtype=np.int32)
+
+        z0_count    = is_z0[elements].sum(axis=1)
+        base_tets   = elements[z0_count == 3]
+        z0_mask_row = is_z0[base_tets]
+        tris        = global_to_z0[base_tets[z0_mask_row].reshape(-1, 3)]
+        c_field     = cortex_mask[z0_count == 3].astype(float)
+        xy          = x[z0_global, :2]
+
+        triang = mtri.Triangulation(xy[:, 0], xy[:, 1], tris)
+        ax.tripcolor(triang, facecolors=c_field, cmap=cmap, vmin=0, vmax=1,
+                     edgecolors='none', alpha=0.85)
+
+    ax.legend(handles=[
+        Patch(facecolor='#e07b54', label='cortex'),
+        Patch(facecolor='#5b9bd5', label='core'),
+    ], loc='upper left', bbox_to_anchor=(1.01, 1), borderaxespad=0)
+    ax.set_aspect('equal')
+    ax.autoscale_view()
+    ax.set_title(title)
     return ax
 
 
