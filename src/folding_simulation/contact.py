@@ -24,9 +24,10 @@ def apply_lateral_contact_projection(
     pial_node_idx: np.ndarray,
     dof_per_node: int = 2,
     x_boundary: float = 0.0,
+    right_wall: bool = False,
 ) -> None:
     """
-    Project pial nodes so that x_deformed >= x_boundary (Tallinen contact).
+    Project pial nodes so they do not cross the sulcus symmetry wall.
 
     Modifies u and v **in place**. Called after each position update in the
     explicit DR loop.
@@ -38,11 +39,14 @@ def apply_lateral_contact_projection(
     v             : (n_dof,) velocity vector     — modified in place
     pial_node_idx : (n_pial,) global indices of pial surface nodes
     dof_per_node  : 2 for CST, 3 for tet-slab
-    x_boundary    : contact wall x-coordinate (Tallinen: 0.0 = left symmetry line)
+    x_boundary    : contact wall x-coordinate
+    right_wall    : if False (default), enforce x_def >= x_boundary (left wall);
+                    if True, enforce x_def <= x_boundary (right wall = sulcus side)
     """
     for p in pial_node_idx:
         x_dof = dof_per_node * p      # x-DOF index of this pial node
         x_def = nodes[p, 0] + u[x_dof]
-        if x_def < x_boundary:
+        violates = (x_def > x_boundary) if right_wall else (x_def < x_boundary)
+        if violates:
             u[x_dof] = x_boundary - nodes[p, 0]   # push back to wall
             v[x_dof] = 0.0                         # kill x-velocity

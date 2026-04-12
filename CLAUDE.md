@@ -317,6 +317,18 @@ At each load step, given the current deformed mesh:
 3. Compute local growth increment: Δg(x) = k · σ(x, t) · Δt
 4. Assemble spatially varying growth tensor F_g(x) and pass to FEM solver
 
+## Fidelity Rule
+
+**Do not deviate from Tallinen's original design without explicit permission.**
+The goal is faithful reproduction first; extensions come after. If a deviation
+is introduced (e.g. as a workaround), it must be documented below.
+
+### Known Deviations from Tallinen
+
+| Deviation | Where | Reason | Status |
+|---|---|---|---|
+| `g_perturb` noise in growth field | `solver.py` `run()`, notebook `G_PERTURB=0.0` | Was set to 0.005 as a workaround when DR was not converging; Tallinen uses only the point force | **Fixed** — `G_PERTURB=0.0` in notebook; parameter still exists in solver but defaults to 0 |
+
 ## Notes
 
 - Self-contact is deferred but will eventually be needed for quantitatively

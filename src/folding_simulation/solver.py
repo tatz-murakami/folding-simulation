@@ -179,6 +179,7 @@ def _explicit_dr_gpu(
     nodes, elements, u, mu_field, lam_field, fixed_dofs,
     dN_all, areas, F_g_inv_all,
     mesh_spacing, K_bulk, tol, max_iter, profile, point_force, pial_node_idx,
+    contact_x_boundary=0.0, contact_right_wall=False,
 ):
     """
     GPU implementation of explicit DR for CST elements.
@@ -297,7 +298,9 @@ def _explicit_dr_gpu(
             if profile: t0 = time.perf_counter()
             u_cpu = cp.asnumpy(u_gpu)
             v_cpu = cp.asnumpy(v_gpu)
-            apply_lateral_contact_projection(nodes, u_cpu, v_cpu, pial_node_idx, 2)
+            apply_lateral_contact_projection(nodes, u_cpu, v_cpu, pial_node_idx, 2,
+                                             x_boundary=contact_x_boundary,
+                                             right_wall=contact_right_wall)
             u_gpu[:] = cp.asarray(u_cpu)
             v_gpu[:] = cp.asarray(v_cpu)
             if profile: _tick("contact", t0)
@@ -325,6 +328,8 @@ def explicit_dr(
     point_force: np.ndarray | None = None,
     pial_node_idx: np.ndarray | None = None,
     device: str = 'cpu',
+    contact_x_boundary: float = 0.0,
+    contact_right_wall: bool = False,
 ) -> tuple[np.ndarray, bool]:
     """
     Explicit dynamic relaxation solver — Tallinen Eqs. 6–7.
@@ -370,6 +375,7 @@ def explicit_dr(
             nodes, elements, u, mu_field, lam_field, fixed_dofs,
             dN_all, vols_or_areas, F_g_inv_all,
             mesh_spacing, K_bulk, tol, max_iter, profile, point_force, pial_node_idx,
+            contact_x_boundary=contact_x_boundary, contact_right_wall=contact_right_wall,
         )
     dof_per_node = 2 if is_cst else 3
 
@@ -482,10 +488,12 @@ def explicit_dr(
         if profile: _tick("position_update", t0)
         # _u_mat is a view of u — stays valid after in-place update
 
-        # Tallinen contact: prevent pial nodes crossing x=0
+        # Tallinen contact: prevent pial nodes crossing the sulcus boundary
         if pial_node_idx is not None:
             if profile: t0 = time.perf_counter()
-            apply_lateral_contact_projection(nodes, u, v, pial_node_idx, dof_per_node)
+            apply_lateral_contact_projection(nodes, u, v, pial_node_idx, dof_per_node,
+                                             x_boundary=contact_x_boundary,
+                                             right_wall=contact_right_wall)
             if profile: _tick("contact", t0)
 
     print(f"    WARNING: DR max_iter={max_iter} reached (rel_res={rel_res**0.5:.2e})")
@@ -589,6 +597,8 @@ def run(
     dr_tol: float = 1e-4,
     # ---- self-contact (explicit solver only, Tallinen lateral projection) ----
     pial_node_idx: np.ndarray | None = None,
+    contact_x_boundary: float = 0.0,
+    contact_right_wall: bool = False,
     # ---- sulcus initiation (explicit solver only) ----
     point_force_dof: int | None = None,
     point_force_magnitude: float = 0.0,
@@ -732,6 +742,8 @@ def run(
                     point_force=point_force,
                     pial_node_idx=pial_node_idx,
                     device=device,
+                    contact_x_boundary=contact_x_boundary,
+                    contact_right_wall=contact_right_wall,
                 )
             else:
                 raise ValueError(f"Unknown solver: {solver!r}. Choose 'newton' or 'explicit'.")
