@@ -39,11 +39,11 @@ where F_g encodes growth and F_e drives elastic stress.
 | Question | Decision | Reason |
 |---|---|---|
 | Language | Python | User preference; speed not a bottleneck yet |
-| FEM backend | NumPy / SciPy / Numba (custom) | Full control over URG feedback loop; same stack as BrainGrowth |
-| Geometry (phase 1) | Idealized ellipsoid | Simpler starting point; validate physics first |
-| Geometry (phase 2) | MRI-derived fetal brain | For full reproduction |
-| Self-contact | Deferred | Complex; not needed to demonstrate folding |
-| URG model | Future extension | Will be integrated after base reproduction |
+| FEM backend | NumPy / SciPy / Numba + CuPy (custom) | Full control over URG feedback loop; same stack as BrainGrowth |
+| Geometry (phase 1) | 2D rect bilayer (Tallinen layout) | Validate physics first |
+| Geometry (phase 2) | 3D spherical/ellipsoidal shell | Reproduce 3D folding |
+| Geometry (phase 4) | MRI-derived fetal brain | For full reproduction |
+| URG model | Future extension | Integrated after base reproduction |
 
 ### Why not FEniCSx?
 
@@ -61,45 +61,19 @@ It was rejected because:
 ### Phase 1 — 2D Bilayer Buckling (validation)
 Goal: observe spontaneous buckling reproducing Tallinen 2014 Fig. 2A/2B.
 
-**Infrastructure (done):**
-- [x] Custom FEM in NumPy/SciPy/Numba (no FEniCSx)
-- [x] Neo-Hookean material (Eq. 1): W = μ/2·[Tr(FFᵀJ^{-2/3})-3] + K/2·(J-1)²
-- [x] Tangential growth tensor F_g = g·I + (1-g)·n̂⊗n̂ (Eq. 4)
-- [x] Multiplicative decomposition F_e = F · G⁻¹ (Eq. 3)
-- [x] Incremental loading with adaptive step halving
-- [x] Newton-Raphson solver (implicit; differs from Tallinen — see note below)
-- [x] Visualization of deformed mesh
-- [x] GI computation (fixed: reference-angle sort, z=0 layer only)
-- [x] Numba parallel assembly (~45x speedup)
-- [x] pypardiso sparse solver
-- [x] Profiled: boundary_conds was bottleneck (2s→33ms), now balanced
+**Done:**
+- [x] Tallinen 2D physics — equations and geometry as specified below (model spec section)
+- [x] Custom FEM in NumPy + Numba parallel assembly (no FEniCSx)
+- [x] Explicit dynamic relaxation solver (primary); Newton-Raphson kept as alternative
+- [x] Self-contact penalty E_c = 4Ka²(h-d)²/h
+- [x] Domain width optimisation per g step (`optimize_domain_width_cst`)
+- [x] GPU acceleration via CuPy (~16× speedup)
+- [x] FIRE optimiser — 12–50k iters/step vs ~170k for fixed-damping DR
+- [x] GI computation and visualisation
 
-**Physics corrections (done):**
-- [x] Fix stiffness: set μ_gray = μ_white (equal moduli — Tallinen's key assumption)
-- [x] Fix growth profile: sigmoid g(y) = 1 + α/(1 + exp(10·(y/T - 1))) implemented
-- [x] Fix surface normals: true pial surface outward normal per element
-- [x] Fix 2D geometry: native 2D CST rect mesh (150×600 nodes, correct BCs)
-- [x] Solver: explicit dynamic relaxation (Tallinen Eqs. 6–7), physics-derived Δt/m/γ
-- [x] Self-contact: lateral boundary projection (pial nodes projected back to x=0)
-- [x] Perturbation: random spatial noise in g field (not cosine mode)
-- [x] Material model: corrected to Tallinen Eq. 1 volumetric-deviatoric split
-      W = μ/2·(I₁·J^{-2/3}-3) + K/2·(J-1)²
-
-**Still different from Tallinen / not done:**
-- [ ] Self-contact penalty: Tallinen uses penalty energy 4Ka²(h-d)²/h for node-face
-      separation d < h=a/3; we use a simpler unilateral boundary projection instead
-- [ ] Verify fold wavelength matches analytical prediction:
-      λ ≈ 2πt (μ_cortex / 3μ_core)^(1/3) — only valid for μ_cortex >> μ_core case
-
-**Additional infrastructure (beyond Tallinen reproduction):**
-- [x] GPU acceleration: CuPy CUDA kernels for residual assembly and scatter (~16× speedup)
-- [x] Domain width optimization: per-step aspect-ratio sweep (Tallinen protocol) implemented
-      via `optimize_domain_width_cst`
-- [x] DR convergence resolved: converges reliably at ~170k iters/step (fixed damping) or
-      ~12–50k iters/step (FIRE optimizer)
-- [x] FIRE optimizer: adaptive dt + velocity mixing toward force direction, all parameters
-      exposed via `run()` (`fire_dt_factor`, `fire_N_min`, `fire_f_inc`, `fire_f_dec`,
-      `fire_alpha_0`, `fire_f_alpha`)
+**Open:**
+- [ ] Verify fold wavelength against the λ ≈ 2πt (μ_cortex / 3μ_core)^(1/3) prediction
+      (only valid in the μ_cortex >> μ_core limit — not the equal-moduli case)
 
 ### Phase 2 — 3D Spherical/Ellipsoidal Brain
 Goal: reproduce qualitative folding patterns from Tallinen 2014 Fig. 3/4.
@@ -151,7 +125,8 @@ folding_simulation/
 │   ├── material.py     # Neo-Hookean constitutive model (stress + tangent)
 │   ├── growth.py       # Growth tensor F_g (uniform Tallinen; extensible for URG)
 │   ├── fem.py          # FEM assembly: residual and stiffness matrix
-│   ├── solver.py       # Newton-Raphson + incremental loading loop
+│   ├── solver.py       # Explicit DR (+ FIRE) and Newton-Raphson, incremental loading loop
+│   ├── contact.py      # Tallinen self-contact penalty
 │   └── postprocess.py  # GI computation, visualization
 ├── notebooks/          # Exploratory analysis and validation
 └── tests/
@@ -177,8 +152,6 @@ where J = det(F).
 - **Shear modulus**: gray matter and white matter have the **same** μ.
   This is the key physical insight of the paper — equal stiffness leads
   to sulcification (cusped folds), NOT wrinkling (sinusoidal folds).
-  Our current implementation with μ_cortex ≠ μ_core is WRONG for reproducing
-  Tallinen. Equal moduli must be used.
 
 ### Growth Tensor (Eqs. 2, 4)
 
@@ -199,8 +172,7 @@ where:
 - `α` = magnitude of expansion; g ≡ 1 + α at pial surface (y=0), g → 1 deep in white matter
 - The factor 10 makes the sigmoid fairly sharp (transitions over ~20% of T)
 
-**This is NOT a sharp binary step.** Our current binary cortex_mask
-implementation is wrong — elements near the interface should receive
+**This is NOT a sharp binary step** — elements near the interface receive
 intermediate g values from this sigmoid formula.
 
 The deformation gradient decomposition (Eq. 3):
@@ -216,19 +188,17 @@ This matches our implementation: `F_e = F @ F_g_inv`.
 
 n̂_s is the **true outward normal to the pial surface** at each element,
 NOT the radial direction from the origin. For non-spherical geometries
-(egg shape, ellipsoid) these differ. Our current `normals` computed as
-radial vectors from centroid are wrong for the egg mesh.
+(ellipsoid) these differ.
 
 ### Solver
 
-- **Explicit solver** for quasistatic equilibration (NOT Newton-Raphson).
-  Tallinen uses an explicit dynamic relaxation / energy minimization approach,
-  not an implicit Newton-Raphson solver. This is a significant difference.
-- **Self-contact**: implemented via a penalty energy preventing surface nodes
-  from penetrating element faces. Contact offset h = a/3 where a is mesh spacing.
-  Penalty energy: 4Ka²(h - d)² / h when separation d < h.
-- **Perturbation**: random spatial variations in growth field to break symmetry.
-  For irregular meshes the mesh itself provides sufficient randomness.
+- **Explicit dynamic relaxation** for quasistatic equilibration — damped
+  second-order dynamics with physics-derived Δt = 0.05·a/√K, m = a², γ = 10m.
+- **Self-contact**: penalty energy 4Ka²(h - d)² / h when separation d < h = a/3,
+  giving a force 8Ka²(h - d)/h that pushes pial nodes away from the symmetry wall.
+- **Perturbation**: random spatial variations in the growth field break symmetry.
+  For irregular meshes the mesh itself provides sufficient randomness; in our
+  2D regular mesh we use the corner point-force trigger instead.
 
 ### 2D Geometry
 
@@ -239,7 +209,9 @@ radial vectors from centroid are wrong for the egg mesh.
 - Top surface: **free**
 - Lateral sides: **symmetric boundary conditions**
 - Only half a sulcus/gyrus simulated (symmetry)
-- Sulcus initiated by a downward force at a surface boundary node (removed after)
+- At each tangential-expansion value, a downward force is applied to a
+  surface node of a lateral boundary to initiate the sulcus; the force is
+  then removed and the system is allowed to relax. (Paper, p. 12671.)
 - NOT an annular geometry — Tallinen 2D is a flat rectangular strip
 
 ### 3D Geometry
@@ -262,11 +234,6 @@ radial vectors from centroid are wrong for the egg mesh.
 | Inner radius | Rᵢ | — | R/2 |
 | Max growth factor | g = 1+α | ~1.3–2.25 | ~√5 ≈ 2.24 |
 | Sigmoid steepness | 10 in exp | fixed | fixed |
-
-### What We Currently Have Wrong
-
-1. **Self-contact**: we use a unilateral boundary projection (pial nodes clipped to x=0).
-   Tallinen uses a penalty energy 4Ka²(h-d)²/h for node-face separation d < h=a/3.
 
 ## URG Model (Uniform Radial Growth)
 
@@ -318,24 +285,18 @@ At each load step, given the current deformed mesh:
 3. Compute local growth increment: Δg(x) = k · σ(x, t) · Δt
 4. Assemble spatially varying growth tensor F_g(x) and pass to FEM solver
 
-## Fidelity Rule
+## Known Deviations from Tallinen
 
-**Do not deviate from Tallinen's original design without explicit permission.**
-The goal is faithful reproduction first; extensions come after. If a deviation
-is introduced (e.g. as a workaround), it must be documented below.
+Do not deviate from Tallinen's design without explicit permission. Any
+deviation introduced as a workaround must be recorded here.
 
-### Known Deviations from Tallinen
 
 | Deviation | Where | Reason | Status |
 |---|---|---|---|
 | `g_perturb` noise in growth field | `solver.py` `run()`, notebook `G_PERTURB=0.0` | Was set to 0.005 as a workaround when DR was not converging; Tallinen uses only the point force | **Fixed** — `G_PERTURB=0.0` in notebook; parameter still exists in solver but defaults to 0 |
+| Point-force timing | `solver.py` `run()` `point_force_steps=5` | Paper re-applies the trigger at every g step (then removes it before relaxation); we apply it only during the first 5 load steps. The seeded sulcus persists under continued growth, so we have not seen a need to re-trigger. | **Open** — not evaluated against paper output |
 
 ## Notes
 
-- Self-contact is deferred but will eventually be needed for quantitatively
-  accurate fold morphology.
-- BrainGrowth uses Numba for performance without FEM; if FEniCSx proves
-  limiting for extensions, switching to a NumPy/Numba custom solver is a
-  viable fallback.
 - Whether to keep Tallinen's bilayer (cortex + subcortical core) or reduce to
   cortex-only domain under URG is an open question — decide after Phase 2.
