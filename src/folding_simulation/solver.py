@@ -787,82 +787,86 @@ def run(
     g_history = []
     step = 0
 
-    while g_current < g_max - 1e-10:
-        step += 1
-        dg = delta_g
+    try:
+        while g_current < g_max - 1e-10:
+            step += 1
+            dg = delta_g
 
-        # Point force: active for first `point_force_steps` load steps
-        point_force = _pf if (solver == 'explicit' and step <= point_force_steps) else None
-        if point_force is not None and step == 1:
-            print(f"  Applying point force (DOF={point_force_dof}, "
-                  f"mag={point_force_magnitude:.4g}) for {point_force_steps} steps")
-        if _pf is not None and step == point_force_steps + 1:
-            print(f"  Point force removed at step {step}")
+            # Point force: active for first `point_force_steps` load steps
+            point_force = _pf if (solver == 'explicit' and step <= point_force_steps) else None
+            if point_force is not None and step == 1:
+                print(f"  Applying point force (DOF={point_force_dof}, "
+                      f"mag={point_force_magnitude:.4g}) for {point_force_steps} steps")
+            if _pf is not None and step == point_force_steps + 1:
+                print(f"  Point force removed at step {step}")
 
-        for halving in range(max_step_halvings + 1):
-            g_target = min(g_current + dg, g_max)
+            for halving in range(max_step_halvings + 1):
+                g_target = min(g_current + dg, g_max)
 
-            # Build per-element g_field
-            if g_shape is not None:
-                g_field = 1.0 + (g_target - 1.0) * g_shape
-            else:
-                g_field = np.ones(len(elements))
-                g_field[cortex_mask] = g_target
+                # Build per-element g_field
+                if g_shape is not None:
+                    g_field = 1.0 + (g_target - 1.0) * g_shape
+                else:
+                    g_field = np.ones(len(elements))
+                    g_field[cortex_mask] = g_target
 
-            F_g_inv_all = precompute_growth_inv(g_field, normals)
+                F_g_inv_all = precompute_growth_inv(g_field, normals)
 
-            print(f"Step {step}  g={g_target:.4f}" +
-                  (f"  [halved x{halving}]" if halving > 0 else ""))
+                print(f"Step {step}  g={g_target:.4f}" +
+                      (f"  [halved x{halving}]" if halving > 0 else ""))
 
-            if solver == 'newton':
-                u_new, success = newton_raphson(
-                    nodes, elements, u,
-                    g_field, mu_field, lam_field, fixed_dofs,
-                    dN_all, vols, normals, F_g_inv_all,
-                    tol=tol, max_iter=max_iter, profile=profile,
-                )
-            elif solver == 'explicit':
-                u_new, success = explicit_dr(
-                    nodes, elements, u,
-                    mu_field, lam_field, fixed_dofs,
-                    dN_all, vols, F_g_inv_all,
-                    mesh_spacing=mesh_spacing,
-                    K_bulk=K_bulk,
-                    tol=dr_tol, max_iter=dr_max_iter,
-                    profile=profile,
-                    point_force=point_force,
-                    pial_node_idx=pial_node_idx,
-                    device=device,
-                    contact_x_boundary=contact_x_boundary,
-                    contact_right_wall=contact_right_wall,
-                    fire=fire,
-                    fire_dt_factor=fire_dt_factor, fire_N_min=fire_N_min,
-                    fire_f_inc=fire_f_inc, fire_f_dec=fire_f_dec,
-                    fire_alpha_0=fire_alpha_0, fire_f_alpha=fire_f_alpha,
-                )
-            else:
-                raise ValueError(f"Unknown solver: {solver!r}. Choose 'newton' or 'explicit'.")
-
-            if success:
-                u = u_new
-                g_current = g_target
-
-                # Tallinen per-step width optimisation (CST only)
-                if optimize_width and is_cst:
-                    s_opt, nodes, dN_all, vols, u = optimize_domain_width_cst(
-                        nodes, elements, u, mu_field, lam_field,
-                        dN_all, vols, F_g_inv_all,
-                        s_min=width_s_min, s_max=width_s_max, n=width_n_candidates,
+                if solver == 'newton':
+                    u_new, success = newton_raphson(
+                        nodes, elements, u,
+                        g_field, mu_field, lam_field, fixed_dofs,
+                        dN_all, vols, normals, F_g_inv_all,
+                        tol=tol, max_iter=max_iter, profile=profile,
                     )
-                    print(f"  Width optimised: s={s_opt:.4f}")
+                elif solver == 'explicit':
+                    u_new, success = explicit_dr(
+                        nodes, elements, u,
+                        mu_field, lam_field, fixed_dofs,
+                        dN_all, vols, F_g_inv_all,
+                        mesh_spacing=mesh_spacing,
+                        K_bulk=K_bulk,
+                        tol=dr_tol, max_iter=dr_max_iter,
+                        profile=profile,
+                        point_force=point_force,
+                        pial_node_idx=pial_node_idx,
+                        device=device,
+                        contact_x_boundary=contact_x_boundary,
+                        contact_right_wall=contact_right_wall,
+                        fire=fire,
+                        fire_dt_factor=fire_dt_factor, fire_N_min=fire_N_min,
+                        fire_f_inc=fire_f_inc, fire_f_dec=fire_f_dec,
+                        fire_alpha_0=fire_alpha_0, fire_f_alpha=fire_f_alpha,
+                    )
+                else:
+                    raise ValueError(f"Unknown solver: {solver!r}. Choose 'newton' or 'explicit'.")
 
-                snapshots.append(u.copy())
-                g_history.append(g_current)
-                break
-            else:
-                dg *= 0.5
-                if halving == max_step_halvings:
-                    print(f"  ERROR: step failed after {max_step_halvings} halvings. Stopping.")
-                    return snapshots, np.array(g_history), nodes
+                if success:
+                    u = u_new
+                    g_current = g_target
+
+                    # Tallinen per-step width optimisation (CST only)
+                    if optimize_width and is_cst:
+                        s_opt, nodes, dN_all, vols, u = optimize_domain_width_cst(
+                            nodes, elements, u, mu_field, lam_field,
+                            dN_all, vols, F_g_inv_all,
+                            s_min=width_s_min, s_max=width_s_max, n=width_n_candidates,
+                        )
+                        print(f"  Width optimised: s={s_opt:.4f}")
+
+                    snapshots.append(u.copy())
+                    g_history.append(g_current)
+                    break
+                else:
+                    dg *= 0.5
+                    if halving == max_step_halvings:
+                        print(f"  ERROR: step failed after {max_step_halvings} halvings. Stopping.")
+                        return snapshots, np.array(g_history), nodes
+    except KeyboardInterrupt:
+        print(f"\n  Interrupted at step {step} (g={g_current:.4f}) — "
+              f"returning {len(snapshots)} snapshots.")
 
     return snapshots, np.array(g_history), nodes

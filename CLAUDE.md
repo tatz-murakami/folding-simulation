@@ -6,7 +6,7 @@ Reproduce the cortical folding simulation from Tallinen et al. (2014), PNAS:
 "On the growth and form of cortical convolutions"
 https://www.pnas.org/doi/10.1073/pnas.1406015111
 
-Then extend it with a custom **URG model** (Uniform Radial Growth model).
+Then extend it with a custom **EVE model** (Equivolume Expansion model).
 
 ## Reference Implementation
 
@@ -39,17 +39,17 @@ where F_g encodes growth and F_e drives elastic stress.
 | Question | Decision | Reason |
 |---|---|---|
 | Language | Python | User preference; speed not a bottleneck yet |
-| FEM backend | NumPy / SciPy / Numba + CuPy (custom) | Full control over URG feedback loop; same stack as BrainGrowth |
+| FEM backend | NumPy / SciPy / Numba + CuPy (custom) | Full control over EVE feedback loop; same stack as BrainGrowth |
 | Geometry (phase 1) | 2D rect bilayer (Tallinen layout) | Validate physics first |
 | Geometry (phase 2) | 3D spherical/ellipsoidal shell | Reproduce 3D folding |
 | Geometry (phase 4) | MRI-derived fetal brain | For full reproduction |
-| URG model | Future extension | Integrated after base reproduction |
+| EVE model | Future extension | Integrated after base reproduction |
 
 ### Why not FEniCSx?
 
 FEniCSx is a Python FEM library that handles assembly and solvers automatically.
 It was rejected because:
-- The URG model requires tight feedback between deformation state and the growth
+- The EVE model requires tight feedback between deformation state and the growth
   field (Js → σ → F_g) at every load step. This sits outside FEniCSx's
   solver-centric abstraction and requires fighting the framework.
 - Full transparency is needed to extend and debug the simulator.
@@ -92,18 +92,25 @@ Goal: reproduce qualitative folding patterns from Tallinen 2014 Fig. 3/4.
 - [ ] (Optional) Compute shape index and rescaled mean curvature for richer
       quantitative validation — see Heuer et al. (2025) eLife 107138
 
-### Phase 3 — URG Model Integration
-Goal: replace Tallinen's uniform growth law with the biologically grounded URG
+### Phase 3 — EVE Model Integration
+Goal: replace Tallinen's uniform growth law with the biologically grounded EVE
 model, enabling protomap-driven prediction of sulcus/gyrus positions.
 
-- [ ] Represent σ₀(x) as a scalar field on the pial surface mesh (the protomap)
-- [ ] Track local surface area Jacobian Js(x,t) during deformation
-- [ ] Implement σ(x,t) = σ₀(x) / Js(x,t) updated each load step
-- [ ] Replace scalar growth factor `g` with spatially varying growth rate k·σ(x,t)
-- [ ] Encode growth as inside-out: new cortical volume added at the pial surface,
-  with both tangential and radial components
-- [ ] Test: uniform σ₀ → should recover Tallinen-like folding
-- [ ] Test: non-uniform σ₀ (protomap) → sulci/gyri appear at prescribed locations
+Strategy: encode σ₀(x) directly via reference mesh-column density (each
+column = one radial glia fiber). Each element adds a fixed absolute volume
+Δa per step ("constant peptide per segment per unit time"), giving a
+per-element growth increment Δg_elem = Δa / V_ref_elem — smaller elements
+grow more. The σ = σ₀/Js feedback then emerges automatically from mesh
+geometry: as columns spread apart under deformation, fewer fibers per unit
+current length means a lower local growth rate. No explicit Js tracking
+is required.
+
+- [ ] Add `generate_cst_nonuniform()` mesh variant — caller supplies an `xs` array
+- [ ] Encode σ₀(x) by reference column density in `xs`
+- [ ] Per-element growth law: fixed Δa per step → Δg_elem = Δa / V_ref_elem
+- [ ] Test: uniform σ₀ (uniform mesh) → recover Tallinen-like folding
+- [ ] Test: non-uniform σ₀ (variable column density) → sulci/gyri at prescribed locations
+- [ ] (Stage 3c) Add radial growth component; today's EVE setup is tangential-only
 - [ ] Decide on simulation domain (bilayer vs. cortex-only) — deferred to after Phase 2
 
 ### Phase 4 — (Optional) MRI-derived Geometry
@@ -123,7 +130,7 @@ folding_simulation/
 │   └── run_phase1.py   # Top-level simulation script for Phase 1
 ├── src/folding_simulation/
 │   ├── material.py     # Neo-Hookean constitutive model (stress + tangent)
-│   ├── growth.py       # Growth tensor F_g (uniform Tallinen; extensible for URG)
+│   ├── growth.py       # Growth tensor F_g (uniform Tallinen; extensible for EVE)
 │   ├── fem.py          # FEM assembly: residual and stiffness matrix
 │   ├── solver.py       # Explicit DR (+ FIRE) and Newton-Raphson, incremental loading loop
 │   ├── contact.py      # Tallinen self-contact penalty
@@ -235,7 +242,7 @@ NOT the radial direction from the origin. For non-spherical geometries
 | Max growth factor | g = 1+α | ~1.3–2.25 | ~√5 ≈ 2.24 |
 | Sigmoid steepness | 10 in exp | fixed | fixed |
 
-## URG Model (Uniform Radial Growth)
+## EVE Model (Equivolume Expansion)
 
 **Biological basis:**
 - Radial glia (RG) fibers span the full thickness of the cortex, from the
@@ -245,7 +252,7 @@ NOT the radial direction from the origin. For non-spherical geometries
 - The "growth frontier" is always the **pial surface** — new cortical tissue
   is added at the outer boundary, layer by layer.
 
-**"Uniform" means:** every RG fiber generates the same volume `k` per time
+**"Equivolume" means:** every RG fiber generates the same volume `k` per time
 step. The variation comes from fiber density σ, not from fiber behavior.
 
 **Core variable:** σ(x, t) — RG fiber density at position x on the pial
@@ -278,12 +285,28 @@ folding begins. By prescribing σ₀, one can program the positions of specific
 gyri and sulci, linking molecular biology to macroscopic fold morphology.
 This is a key capability that Tallinen 2014 lacks.
 
-**Coupling to FEM solver:**
-At each load step, given the current deformed mesh:
-1. Compute Js(x, t) from mesh deformation (surface area change at each node)
-2. Update σ(x, t) = σ₀(x) / Js(x, t)
-3. Compute local growth increment: Δg(x) = k · σ(x, t) · Δt
-4. Assemble spatially varying growth tensor F_g(x) and pass to FEM solver
+**Coupling to FEM solver (mesh-encoded):**
+
+σ₀(x) is encoded by the *reference* column density of the CST mesh —
+denser columns where σ₀ is higher. Each element/segment adds a fixed
+absolute area Δa per step (the "constant peptide per segment" biology).
+For an element with reference area V_ref this is implemented as:
+```
+g_field[elem] += Δa / V_ref[elem]     each step
+```
+So smaller elements get a larger per-step increment. The remainder of the
+solver path is unchanged — F_g is assembled from `g_field` element-wise as today.
+
+The σ = σ₀/Js dilution emerges automatically from mesh geometry as columns
+spread apart under deformation; no explicit Js computation is required. The
+underlying physics is still `dV/dt = k · σ`, but Js is implicit in the
+deformed mesh rather than tracked explicitly.
+
+Limitations of this initial setup:
+- Tangential growth only (matches Tallinen); radial growth is a later refinement.
+- Assumes the elastic response is near-incompressible (K ≫ μ), so that
+  natural and current element volumes track each other. Tallinen's K = 10³μ
+  in 2D satisfies this.
 
 ## Known Deviations from Tallinen
 
@@ -299,4 +322,4 @@ deviation introduced as a workaround must be recorded here.
 ## Notes
 
 - Whether to keep Tallinen's bilayer (cortex + subcortical core) or reduce to
-  cortex-only domain under URG is an open question — decide after Phase 2.
+  cortex-only domain under EVE is an open question — decide after Phase 2.
