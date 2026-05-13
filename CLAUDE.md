@@ -96,20 +96,20 @@ Goal: reproduce qualitative folding patterns from Tallinen 2014 Fig. 3/4.
 Goal: replace Tallinen's uniform growth law with the biologically grounded EVE
 model, enabling protomap-driven prediction of sulcus/gyrus positions.
 
-Strategy: encode σ₀(x) directly via reference mesh-column density (each
-column = one radial glia fiber). Each element adds a fixed absolute volume
-Δa per step ("constant peptide per segment per unit time"), giving a
-per-element growth increment Δg_elem = Δa / V_ref_elem — smaller elements
-grow more. The σ = σ₀/Js feedback then emerges automatically from mesh
-geometry: as columns spread apart under deformation, fewer fibers per unit
-current length means a lower local growth rate. No explicit Js tracking
-is required.
+Strategy: encode the protomap directly via reference mesh-column density
+(each column = one radial glia fiber, each element = one segment). Each
+element adds a fixed absolute volume Δa per step (the per-segment
+equivolume postulate), giving a per-element growth-factor increment
+Δg_elem = Δa / V_ref_elem — smaller elements grow more. The self-limiting
+feedback emerges from mesh geometry: as columns spread apart under
+deformation, fewer segments per unit current length means a lower local
+growth rate per unit current area. No explicit feedback law needed.
 
 - [ ] Add `generate_cst_nonuniform()` mesh variant — caller supplies an `xs` array
-- [ ] Encode σ₀(x) by reference column density in `xs`
+- [ ] Encode the protomap by reference column density in `xs`
 - [ ] Per-element growth law: fixed Δa per step → Δg_elem = Δa / V_ref_elem
-- [ ] Test: uniform σ₀ (uniform mesh) → recover Tallinen-like folding
-- [ ] Test: non-uniform σ₀ (variable column density) → sulci/gyri at prescribed locations
+- [ ] Test: uniform protomap (uniform mesh) → recover Tallinen-like folding
+- [ ] Test: non-uniform protomap (variable column density) → sulci/gyri at prescribed locations
 - [ ] (Stage 3c) Add radial growth component; today's EVE setup is tangential-only
 - [ ] Decide on simulation domain (bilayer vs. cortex-only) — deferred to after Phase 2
 
@@ -244,63 +244,52 @@ NOT the radial direction from the origin. For non-spherical geometries
 
 ## EVE Model (Equivolume Expansion)
 
+**Postulate:** each *segment* of a radial glia (RG) fiber produces the same
+absolute volume per unit time. A fiber spans the cortex from white matter
+to pial surface and is composed of many segments along its length; the
+unit of equivolume production is the segment, not the whole fiber. The
+production rate is fixed by cell biology — it is **invariant to how
+stretched or compressed the segment becomes during gyrification**. In our
+mesh, one segment corresponds to one element.
+
 **Biological basis:**
-- Radial glia (RG) fibers span the full thickness of the cortex, from the
-  white matter surface to the pial surface.
+- RG fibers span the full thickness of the cortex, from white matter to
+  pial surface.
 - During corticogenesis, neurons are generated in an **inside-out** sequence:
   deeper layers (VI) form first, superficial layers (II/III) form last.
 - The "growth frontier" is always the **pial surface** — new cortical tissue
   is added at the outer boundary, layer by layer.
 
-**"Equivolume" means:** every RG fiber generates the same volume `k` per time
-step. The variation comes from fiber density σ, not from fiber behavior.
-
-**Core variable:** σ(x, t) — RG fiber density at position x on the pial
-surface at time t (fibers per unit length in 2D; per unit area in 3D).
-
-**σ dynamics:** RG fibers are fixed in total number. As the pial surface
-expands tangentially, the same fibers are distributed over more area:
-
-```
-σ(x, t) = σ₀(x) / Js(x, t)
-```
-
-where:
-- `σ₀(x)` = initial fiber density (the **protomap**)
-- `Js(x, t)` = local surface area Jacobian = current area / reference area
-
-This is a **self-limiting negative feedback**: fast local growth → surface
-expands → σ dilutes → growth slows.
-
-**Local growth rate:**
-```
-dV/dt (x, t) = k · σ(x, t)
-```
-
-Growth has both **tangential and radial** components.
+**Self-limiting feedback (emergent):**
+Segments are fixed material points in the reference frame — they do not
+multiply or migrate. As the pial surface stretches tangentially, the same
+segments cover more current length, so the growth contribution per unit
+*current* length decreases. Fast local growth → surface expands → segments
+spread out → growth rate per unit current area drops. The system
+self-limits without any explicit rate-control law.
 
 **Why this matters:**
-σ₀(x) encodes the protomap — the fate map of cortical areas set before
-folding begins. By prescribing σ₀, one can program the positions of specific
-gyri and sulci, linking molecular biology to macroscopic fold morphology.
-This is a key capability that Tallinen 2014 lacks.
+The protomap — the initial spatial density of segments along the pial
+surface — encodes the fate map of cortical areas set before folding begins.
+By prescribing where segments are denser or sparser, one can program the
+positions of specific gyri and sulci, linking molecular biology to
+macroscopic fold morphology. This is a key capability that Tallinen 2014
+lacks.
 
 **Coupling to FEM solver (mesh-encoded):**
 
-σ₀(x) is encoded by the *reference* column density of the CST mesh —
-denser columns where σ₀ is higher. Each element/segment adds a fixed
-absolute area Δa per step (the "constant peptide per segment" biology).
-For an element with reference area V_ref this is implemented as:
+The protomap is encoded by the *reference* column density of the CST mesh
+— denser columns where more fibers are present. Each element/segment adds
+a fixed absolute area Δa per step. For an element with reference area
+V_ref this is implemented as:
 ```
 g_field[elem] += Δa / V_ref[elem]     each step
 ```
-So smaller elements get a larger per-step increment. The remainder of the
-solver path is unchanged — F_g is assembled from `g_field` element-wise as today.
-
-The σ = σ₀/Js dilution emerges automatically from mesh geometry as columns
-spread apart under deformation; no explicit Js computation is required. The
-underlying physics is still `dV/dt = k · σ`, but Js is implicit in the
-deformed mesh rather than tracked explicitly.
+The increment uses the **reference** volume — this is what makes the
+per-segment production rate invariant to elastic deformation, matching the
+postulate. Smaller elements (regions of higher fiber density) therefore
+get a larger per-step growth-factor increment. The remainder of the solver
+path is unchanged — F_g is assembled from `g_field` element-wise as today.
 
 Limitations of this initial setup:
 - Tangential growth only (matches Tallinen); radial growth is a later refinement.
