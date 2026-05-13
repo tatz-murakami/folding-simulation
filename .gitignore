@@ -38,3 +38,6 @@ Thumbs.db
 # IDE
 .vscode/
 .idea/
+
+# Reference papers — copyrighted PDFs, kept local only
+references/

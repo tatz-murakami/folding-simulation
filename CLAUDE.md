@@ -86,14 +86,20 @@ Goal: observe spontaneous buckling reproducing Tallinen 2014 Fig. 2A/2B.
       W = μ/2·(I₁·J^{-2/3}-3) + K/2·(J-1)²
 
 **Still different from Tallinen / not done:**
-- [ ] DR not converging: rel_res ~0.4 after 10,000 iterations at g=1.005 — solver
-      is not equilibrating; root cause unknown (damping, dt, or reference residual issue)
-- [ ] Domain width optimization: Tallinen sweeps aspect ratio at each g step to find
-      energy-minimizing width; we use a fixed width (T) — approximation
 - [ ] Self-contact penalty: Tallinen uses penalty energy 4Ka²(h-d)²/h for node-face
       separation d < h=a/3; we use a simpler unilateral boundary projection instead
 - [ ] Verify fold wavelength matches analytical prediction:
       λ ≈ 2πt (μ_cortex / 3μ_core)^(1/3) — only valid for μ_cortex >> μ_core case
+
+**Additional infrastructure (beyond Tallinen reproduction):**
+- [x] GPU acceleration: CuPy CUDA kernels for residual assembly and scatter (~16× speedup)
+- [x] Domain width optimization: per-step aspect-ratio sweep (Tallinen protocol) implemented
+      via `optimize_domain_width_cst`
+- [x] DR convergence resolved: converges reliably at ~170k iters/step (fixed damping) or
+      ~12–50k iters/step (FIRE optimizer)
+- [x] FIRE optimizer: adaptive dt + velocity mixing toward force direction, all parameters
+      exposed via `run()` (`fire_dt_factor`, `fire_N_min`, `fire_f_inc`, `fire_f_dec`,
+      `fire_alpha_0`, `fire_f_alpha`)
 
 ### Phase 2 — 3D Spherical/Ellipsoidal Brain
 Goal: reproduce qualitative folding patterns from Tallinen 2014 Fig. 3/4.
@@ -259,13 +265,8 @@ radial vectors from centroid are wrong for the egg mesh.
 
 ### What We Currently Have Wrong
 
-1. **Stiffness ratio**: we use μ_cortex/μ_core ≈ 30. Tallinen uses μ_cortex = μ_core.
-2. **Growth profile**: we use a binary step (cortex_mask). Tallinen uses a sigmoid g(y).
-3. **Surface normals**: we use radial vectors from origin. Tallinen uses true pial surface normals.
-4. **Solver**: we use implicit Newton-Raphson. Tallinen uses explicit dynamic relaxation.
-5. **2D geometry**: we use an annulus. Tallinen 2D uses a flat rectangle with symmetry BCs.
-6. **Self-contact**: not implemented. Tallinen includes it.
-7. **Perturbation**: we use a mode-shaped cosine. Tallinen uses random noise (or relies on mesh irregularity).
+1. **Self-contact**: we use a unilateral boundary projection (pial nodes clipped to x=0).
+   Tallinen uses a penalty energy 4Ka²(h-d)²/h for node-face separation d < h=a/3.
 
 ## URG Model (Uniform Radial Growth)
 

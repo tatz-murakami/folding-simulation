@@ -21,7 +21,7 @@ from .fem import (assemble, assemble_residual, assemble_residual_cst,
                   min_jacobian, precompute_mesh_data, precompute_mesh_data_cst,
                   precompute_growth_inv, make_cst_buffers,
                   compute_strain_energy_cst)
-from .contact import apply_lateral_contact_projection
+from .contact import contact_penalty_force, apply_lateral_contact_projection
 
 
 J_MIN_SAFE   = 0.1   # minimum det(F_e) allowed during line search
@@ -181,6 +181,8 @@ def _explicit_dr_gpu(
     mesh_spacing, K_bulk, tol, max_iter, profile, point_force, pial_node_idx,
     contact_x_boundary=0.0, contact_right_wall=False,
     fire=False,
+    fire_dt_factor=10.0, fire_N_min=5, fire_f_inc=1.1,
+    fire_f_dec=0.5, fire_alpha_0=0.1, fire_f_alpha=0.99,
 ):
     """
     GPU implementation of explicit DR for CST elements.
@@ -233,14 +235,15 @@ def _explicit_dr_gpu(
     # Point force on GPU (if any)
     _pf_gpu = cp.asarray(point_force) if point_force is not None else None
 
-    # FIRE parameters (Bitzek et al. 2006)
+    # Precompute pial x-DOF indices for cheap contact transfer (~150 floats)
+    if pial_node_idx is not None:
+        _pial_x_dofs     = np.array([2 * p for p in pial_node_idx], dtype=np.int32)
+        _pial_x_dofs_gpu = cp.asarray(_pial_x_dofs)
+        _u_pial_buf      = np.zeros(n_dof)   # reused buffer — avoids per-iter allocation
+
+    # FIRE state (Bitzek et al. 2006)
     if fire:
-        fire_N_min    = 5
-        fire_f_inc    = 1.1
-        fire_f_dec    = 0.5
-        fire_alpha_0  = 0.1
-        fire_f_alpha  = 0.99
-        fire_dt_max   = 10.0 * dt
+        fire_dt_max   = fire_dt_factor * dt
         fire_alpha    = fire_alpha_0
         fire_n_steps  = 0
         fire_n_resets = 0
@@ -299,6 +302,16 @@ def _explicit_dr_gpu(
             f_gpu = f_gpu + _pf_gpu
         f_gpu[_fixed_gpu] = 0.0
 
+        # ---- Contact penalty (Tallinen: E_c = 4Ka²(h−d)²/h, h=a/3) ----
+        if pial_node_idx is not None:
+            if profile: t0_c = time.perf_counter()
+            _u_pial_buf[_pial_x_dofs] = cp.asnumpy(u_gpu[_pial_x_dofs_gpu])
+            f_c = contact_penalty_force(
+                pial_node_idx, nodes, _u_pial_buf, mesh_spacing, K_bulk,
+                x_boundary=contact_x_boundary, right_wall=contact_right_wall)
+            f_gpu[_pial_x_dofs_gpu] += cp.asarray(f_c[_pial_x_dofs])
+            if profile: _tick("contact", t0_c)
+
         if fire:
             # FIRE: Euler step, then mix v toward F direction
             v_gpu += force_coeff * f_gpu
@@ -331,18 +344,6 @@ def _explicit_dr_gpu(
         u_gpu += dt * v_gpu
         if profile: _tick("velocity_update", t0)
 
-        # ---- Contact ----
-        if pial_node_idx is not None:
-            if profile: t0 = time.perf_counter()
-            u_cpu = cp.asnumpy(u_gpu)
-            v_cpu = cp.asnumpy(v_gpu)
-            apply_lateral_contact_projection(nodes, u_cpu, v_cpu, pial_node_idx, 2,
-                                             x_boundary=contact_x_boundary,
-                                             right_wall=contact_right_wall)
-            u_gpu[:] = cp.asarray(u_cpu)
-            v_gpu[:] = cp.asarray(v_cpu)
-            if profile: _tick("contact", t0)
-
     tag = f" FIRE n_resets={fire_n_resets}" if fire else ""
     print(f"    WARNING: DR (GPU) max_iter={max_iter} reached "
           f"(rel_res={rel_res**0.5:.2e}{tag})")
@@ -370,6 +371,12 @@ def explicit_dr(
     contact_x_boundary: float = 0.0,
     contact_right_wall: bool = False,
     fire: bool = False,
+    fire_dt_factor: float = 10.0,
+    fire_N_min: int = 5,
+    fire_f_inc: float = 1.1,
+    fire_f_dec: float = 0.5,
+    fire_alpha_0: float = 0.1,
+    fire_f_alpha: float = 0.99,
 ) -> tuple[np.ndarray, bool]:
     """
     Explicit dynamic relaxation solver — Tallinen Eqs. 6–7.
@@ -417,6 +424,8 @@ def explicit_dr(
             mesh_spacing, K_bulk, tol, max_iter, profile, point_force, pial_node_idx,
             contact_x_boundary=contact_x_boundary, contact_right_wall=contact_right_wall,
             fire=fire,
+            fire_dt_factor=fire_dt_factor, fire_N_min=fire_N_min, fire_f_inc=fire_f_inc,
+            fire_f_dec=fire_f_dec, fire_alpha_0=fire_alpha_0, fire_f_alpha=fire_f_alpha,
         )
     dof_per_node = 2 if is_cst else 3
 
@@ -433,14 +442,9 @@ def explicit_dr(
     res_norm_0 = None
     rel_res = 1.0
 
-    # FIRE parameters (Bitzek et al. 2006)
+    # FIRE state (Bitzek et al. 2006)
     if fire:
-        fire_N_min    = 5
-        fire_f_inc    = 1.1
-        fire_f_dec    = 0.5
-        fire_alpha_0  = 0.1
-        fire_f_alpha  = 0.99
-        fire_dt_max   = 10.0 * dt
+        fire_dt_max   = fire_dt_factor * dt
         fire_alpha    = fire_alpha_0
         fire_n_steps  = 0
         fire_n_resets = 0
@@ -532,6 +536,14 @@ def explicit_dr(
             f_total += point_force
         f_total[fixed_dofs] = 0.0
 
+        # Contact penalty (Tallinen: E_c = 4Ka²(h−d)²/h, h=a/3)
+        if pial_node_idx is not None:
+            if profile: t0_c = time.perf_counter()
+            f_total += contact_penalty_force(
+                pial_node_idx, nodes, u, mesh_spacing, K_bulk,
+                x_boundary=contact_x_boundary, right_wall=contact_right_wall)
+            if profile: _tick("contact", t0_c)
+
         if fire:
             # FIRE: Euler step, then mix v toward F direction
             v += force_coeff * f_total
@@ -565,13 +577,6 @@ def explicit_dr(
         u += dt * v
         if profile: _tick("velocity_update", t0)
         # _u_mat is a view of u — stays valid after in-place update
-
-        if pial_node_idx is not None:
-            if profile: t0 = time.perf_counter()
-            apply_lateral_contact_projection(nodes, u, v, pial_node_idx, dof_per_node,
-                                             x_boundary=contact_x_boundary,
-                                             right_wall=contact_right_wall)
-            if profile: _tick("contact", t0)
 
     tag = f" FIRE n_resets={fire_n_resets}" if fire else ""
     print(f"    WARNING: DR max_iter={max_iter} reached (rel_res={rel_res**0.5:.2e}{tag})")
@@ -688,6 +693,12 @@ def run(
     device: str = 'cpu',
     # ---- FIRE optimizer ----
     fire: bool = False,
+    fire_dt_factor: float = 10.0,
+    fire_N_min: int = 5,
+    fire_f_inc: float = 1.1,
+    fire_f_dec: float = 0.5,
+    fire_alpha_0: float = 0.1,
+    fire_f_alpha: float = 0.99,
     # ---- domain width optimisation (Tallinen per-step aspect-ratio sweep) ----
     optimize_width: bool = False,
     width_s_min: float = 0.5,
@@ -825,6 +836,9 @@ def run(
                     contact_x_boundary=contact_x_boundary,
                     contact_right_wall=contact_right_wall,
                     fire=fire,
+                    fire_dt_factor=fire_dt_factor, fire_N_min=fire_N_min,
+                    fire_f_inc=fire_f_inc, fire_f_dec=fire_f_dec,
+                    fire_alpha_0=fire_alpha_0, fire_f_alpha=fire_f_alpha,
                 )
             else:
                 raise ValueError(f"Unknown solver: {solver!r}. Choose 'newton' or 'explicit'.")
