@@ -78,19 +78,50 @@ Goal: observe spontaneous buckling reproducing Tallinen 2014 Fig. 2A/2B.
 ### Phase 2 — 3D Spherical/Ellipsoidal Brain
 Goal: reproduce qualitative folding patterns from Tallinen 2014 Fig. 3/4.
 
-- [ ] Create 3D thick spherical shell mesh: outer radius R, inner radius R/2
-      - Small brains: full shell, irregular tetrahedral mesh
-      - Large brains: patch with periodic BCs, ≥8 element layers through cortex
-- [ ] Equal shear modulus μ for cortex and white matter (K=5μ, ν≈0.4 in 3D)
-- [ ] Implement sigmoid growth profile g(y) with transversely isotropic area expansion g²
-- [ ] True surface normals for growth tensor
-- [ ] Self-contact
-- [ ] Clamp inner surface (r = R/2)
-- [ ] Random perturbation in g field to break symmetry
-- [ ] Ramp growth, visualize 3D folding
-- [ ] Compute GI and compare to paper (target GI≈2.8 for R/T=20, g²=5)
-- [ ] (Optional) Compute shape index and rescaled mean curvature for richer
-      quantitative validation — see Heuer et al. (2025) eLife 107138
+**Done:**
+- [x] 3D thick spherical shell mesh, R/2 ≤ |x| ≤ R — small brains, full shell,
+      irregular tetrahedral mesh via Gmsh (`mesh/sphere_3d.py`). Mesh size near
+      pial vs deep WM tunable (`mesh_size`, `mesh_size_factor_inner`).
+- [x] Equal shear modulus μ for cortex and white matter (K = 5μ, ν ≈ 0.4 in 3D)
+      — uniform `mu_field`, `K_3D = 5·MU` in `phase2_exploration.ipynb`.
+- [x] Sigmoid growth profile g(y) with transversely isotropic tangential
+      expansion g² — `sphere_3d.sigmoid_growth_shape()`; `Simulation` rescales
+      per load step. 3D growth tensor `F_g = I + (g−1)(I − n⊗n)` via
+      `plane_strain_growth=False`.
+- [x] True outward surface normals — `elem_normals` per cortex tet (centroid-
+      radial direction; exact for a sphere).
+- [x] Inner-surface clamp at r = R/2 — `fixed_dofs` from mesh generator.
+- [x] Random perturbation in g field to break symmetry — `g_perturb` knob on
+      `Simulation`; for irregular meshes, mesh randomness is sufficient on its
+      own, so the notebook uses `G_PERTURB = 0`.
+- [x] Self-contact — node-face penalty (Tallinen p. 12671), CPU + GPU; opt-in
+      via `pial_node_idx`/`pial_faces` to `Simulation`. Two modes: `'sharp'`
+      (Tallinen literal 4Ka²(h−d/2)², force jumps at d=h) and `'smooth'`
+      (Ka²(h−d)², decays smoothly to zero at d=h). GPU path uses a native
+      CUDA kernel — no per-iter CPU↔GPU round-trip. Two GPU spatial-query
+      algorithms (`contact_algorithm` knob on `Simulation`): `'hash'`
+      (default; uniform spatial grid + `cp.argsort`/`cp.searchsorted`,
+      ~2× faster than brute at default mesh, essential at Tallinen scale)
+      and `'brute'` (all-pairs scan; kept as a fallback / parity oracle).
+- [x] Ramp growth and visualise 3D folding — `phase2_exploration.ipynb` runs
+      the full pipeline end-to-end and renders three napari surface layers
+      (pial, cortex/WM interface, inner clamp) lifted to 4-D so the snapshot
+      slider scrubs the time course.
+
+**Open:**
+- [ ] Compute 3D GI on the deformed pial surface and compare to paper
+      (target GI ≈ 2.8 for R/T = 20, g² = 5). This is the main remaining
+      quantitative-validation step. Phase 1 has `postprocess.py` for 2D GI;
+      nothing equivalent exists for 3D yet.
+- [ ] Large-brain patch geometry — 320 × 320 × 80 regular cubical mesh with
+      periodic BCs along the patch edges; ≥ 8 element layers through cortex.
+      Only needed to reproduce Fig. 4 specifically; the small-brain full
+      shell already covers Fig. 3.
+- [ ] (Optional) Shape index and rescaled mean curvature for richer
+      quantitative validation — see Heuer et al. (2025) eLife 107138.
+- [ ] (Optional) True surface normals for non-spherical geometries
+      (ellipsoid). Current normals are exact only for a sphere; an ellipsoid
+      would need analytic-or-kd-tree normals.
 
 ### Phase 3 — EVE Model Integration
 Goal: replace Tallinen's uniform growth law with the biologically grounded EVE

@@ -24,6 +24,8 @@ Usage
 import math
 import numpy as np
 
+import math
+
 try:
     import cupy as cp
     from numba import cuda, float64, int32, boolean
@@ -325,6 +327,329 @@ if HAS_GPU:
 
 
     # -----------------------------------------------------------------------
+    # CUDA kernel — 3D pial self-contact (Tallinen, p. 12671)
+    # 1 thread per (face, pial-node) pair; brute-force pair scan.
+    # -----------------------------------------------------------------------
+
+    @cuda.jit
+    def pial_contact_kernel(
+        pial_node_idx,     # (n_pial,)            int32
+        pial_faces,        # (n_face, 3)          int32
+        allowed_pairs,     # (n_pial, n_face)     bool
+        nodes,             # (n_nodes, 3)         float64  — reference
+        u_mat,             # (n_nodes, 3)         float64  — displacement
+        h,                 # scalar               float64
+        K_a2,              # scalar K · a²        float64
+        mode,              # 0 = sharp, 1 = smooth  int32
+        f_contact,         # (3·n_nodes,)         float64  — output, pre-zeroed
+    ):
+        """
+        Brute-force GPU node-face contact.  Replicates `pial_contact_force_3d`
+        from contact.py one (face, node) pair per thread.
+
+        Numerical parity with the scipy CPU path is exact up to float-add
+        reorder (atomic.add is not associative).
+        """
+        f_idx, i_idx = cuda.grid(2)
+        n_face = pial_faces.shape[0]
+        n_pial = pial_node_idx.shape[0]
+        if f_idx >= n_face or i_idx >= n_pial:
+            return
+        if not allowed_pairs[i_idx, f_idx]:
+            return
+
+        # ---- Face vertices (deformed) ----
+        fv0 = pial_faces[f_idx, 0]
+        fv1 = pial_faces[f_idx, 1]
+        fv2 = pial_faces[f_idx, 2]
+        v0x = nodes[fv0, 0] + u_mat[fv0, 0]
+        v0y = nodes[fv0, 1] + u_mat[fv0, 1]
+        v0z = nodes[fv0, 2] + u_mat[fv0, 2]
+        v1x = nodes[fv1, 0] + u_mat[fv1, 0]
+        v1y = nodes[fv1, 1] + u_mat[fv1, 1]
+        v1z = nodes[fv1, 2] + u_mat[fv1, 2]
+        v2x = nodes[fv2, 0] + u_mat[fv2, 0]
+        v2y = nodes[fv2, 1] + u_mat[fv2, 1]
+        v2z = nodes[fv2, 2] + u_mat[fv2, 2]
+
+        # ---- Edge vectors and unit normal ----
+        e1x = v1x - v0x;  e1y = v1y - v0y;  e1z = v1z - v0z
+        e2x = v2x - v0x;  e2y = v2y - v0y;  e2z = v2z - v0z
+        nx  = e1y * e2z - e1z * e2y
+        ny  = e1z * e2x - e1x * e2z
+        nz  = e1x * e2y - e1y * e2x
+        area_norm = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if area_norm < 1e-14:
+            return
+        inv_area = 1.0 / area_norm
+        nhx = nx * inv_area
+        nhy = ny * inv_area
+        nhz = nz * inv_area
+
+        # ---- Pial node (deformed) and signed-distance gate ----
+        p = pial_node_idx[i_idx]
+        px = nodes[p, 0] + u_mat[p, 0]
+        py = nodes[p, 1] + u_mat[p, 1]
+        pz = nodes[p, 2] + u_mat[p, 2]
+        relx = px - v0x;  rely = py - v0y;  relz = pz - v0z
+        d_signed = relx * nhx + rely * nhy + relz * nhz
+        d_abs = d_signed if d_signed >= 0.0 else -d_signed
+        if d_abs >= h:
+            return
+
+        # ---- Foot point + barycentric in-triangle test ----
+        foot_x = px - d_signed * nhx
+        foot_y = py - d_signed * nhy
+        foot_z = pz - d_signed * nhz
+        rpx = foot_x - v0x;  rpy = foot_y - v0y;  rpz = foot_z - v0z
+        d00 = e1x * e1x + e1y * e1y + e1z * e1z
+        d01 = e1x * e2x + e1y * e2y + e1z * e2z
+        d11 = e2x * e2x + e2y * e2y + e2z * e2z
+        denom = d00 * d11 - d01 * d01
+        if denom < 1e-30:
+            return
+        d0p = rpx * e1x + rpy * e1y + rpz * e1z
+        d1p = rpx * e2x + rpy * e2y + rpz * e2z
+        u_b = (d11 * d0p - d01 * d1p) / denom
+        v_b = (d00 * d1p - d01 * d0p) / denom
+        w_b = 1.0 - u_b - v_b
+        if u_b < 0.0 or v_b < 0.0 or w_b < 0.0:
+            return
+
+        # ---- Penalty magnitude (matches CPU contact.py) ----
+        if mode == 0:                              # 'sharp'
+            f_mag = 4.0 * K_a2 * (h - 0.5 * d_abs)
+        else:                                       # 'smooth'
+            f_mag = 2.0 * K_a2 * (h - d_abs)
+
+        sign = 1.0 if d_signed > 0.0 else -1.0
+        Fx = f_mag * sign * nhx
+        Fy = f_mag * sign * nhy
+        Fz = f_mag * sign * nhz
+
+        # ---- Atomic scatter: +F on contact node; bary-weighted −F on face ----
+        cuda.atomic.add(f_contact, 3 * p + 0,  Fx)
+        cuda.atomic.add(f_contact, 3 * p + 1,  Fy)
+        cuda.atomic.add(f_contact, 3 * p + 2,  Fz)
+        cuda.atomic.add(f_contact, 3 * fv0 + 0, -w_b * Fx)
+        cuda.atomic.add(f_contact, 3 * fv0 + 1, -w_b * Fy)
+        cuda.atomic.add(f_contact, 3 * fv0 + 2, -w_b * Fz)
+        cuda.atomic.add(f_contact, 3 * fv1 + 0, -u_b * Fx)
+        cuda.atomic.add(f_contact, 3 * fv1 + 1, -u_b * Fy)
+        cuda.atomic.add(f_contact, 3 * fv1 + 2, -u_b * Fz)
+        cuda.atomic.add(f_contact, 3 * fv2 + 0, -v_b * Fx)
+        cuda.atomic.add(f_contact, 3 * fv2 + 1, -v_b * Fy)
+        cuda.atomic.add(f_contact, 3 * fv2 + 2, -v_b * Fz)
+
+
+    # -----------------------------------------------------------------------
+    # Spatial-hash contact — hash kernel (1 thread per pial node)
+    # -----------------------------------------------------------------------
+
+    @cuda.jit
+    def cell_hash_kernel(
+        pial_node_idx,    # (n_pial,)        int32
+        nodes,            # (n_nodes, 3)     float64 — reference
+        u_mat,            # (n_nodes, 3)     float64 — displacement
+        origin_x,         # scalar float64
+        origin_y,         # scalar float64
+        origin_z,         # scalar float64
+        inv_c,            # scalar float64 — 1/cell_edge
+        n_x,              # int32 — grid extent along x
+        n_y,              # int32 — grid extent along y
+        n_z,              # int32 — grid extent along z
+        cell_ids,         # (n_pial,)        int32 — OUTPUT
+    ):
+        """
+        Hash each pial node's deformed position into a flat 3-D grid cell.
+        Cells outside [0, n_xyz) clamp to the grid border so every node
+        gets a valid cell id — the query kernel does its own range checks.
+        """
+        i = cuda.grid(1)
+        if i >= pial_node_idx.shape[0]:
+            return
+        p = pial_node_idx[i]
+        x = nodes[p, 0] + u_mat[p, 0]
+        y = nodes[p, 1] + u_mat[p, 1]
+        z = nodes[p, 2] + u_mat[p, 2]
+
+        ix = int(math.floor((x - origin_x) * inv_c))
+        iy = int(math.floor((y - origin_y) * inv_c))
+        iz = int(math.floor((z - origin_z) * inv_c))
+        if ix < 0:        ix = 0
+        elif ix >= n_x:   ix = n_x - 1
+        if iy < 0:        iy = 0
+        elif iy >= n_y:   iy = n_y - 1
+        if iz < 0:        iz = 0
+        elif iz >= n_z:   iz = n_z - 1
+
+        cell_ids[i] = ix + iy * n_x + iz * n_x * n_y
+
+
+    # -----------------------------------------------------------------------
+    # Spatial-hash contact — query kernel (1 thread per face)
+    # -----------------------------------------------------------------------
+
+    @cuda.jit
+    def pial_contact_hash_kernel(
+        pial_node_idx,    # (n_pial,)            int32
+        pial_faces,       # (n_face, 3)          int32
+        allowed_pairs,    # (n_pial, n_face)     bool
+        sort_order,       # (n_pial,)            int64 — cp.argsort output
+        cell_starts,      # (n_cells + 1,)       int32 — searchsorted output
+        nodes,            # (n_nodes, 3)         float64 — reference
+        u_mat,            # (n_nodes, 3)         float64 — displacement
+        origin_x, origin_y, origin_z,  # scalars
+        inv_c,            # scalar — 1/cell_edge
+        n_x, n_y, n_z,    # int32 — grid extents
+        h,                # scalar — Tallinen contact offset
+        K_a2,             # scalar — K · a²
+        mode,             # 0 = sharp, 1 = smooth
+        f_contact,        # (3·n_nodes,)         float64 — output, pre-zeroed
+    ):
+        """
+        Spatial-hash query: visit only the cells overlapping the face's
+        deformed bbox plus the contact offset h.  Replaces the all-pairs
+        scan with O(face_bbox_cells × nodes_per_cell) tests.
+
+        Geometry, force formula and atomic scatter match
+        `pial_contact_kernel` byte-for-byte — only the candidate set
+        comes from the hash grid instead of "all pial nodes."
+        """
+        f_idx = cuda.grid(1)
+        n_face = pial_faces.shape[0]
+        if f_idx >= n_face:
+            return
+
+        # ---- Face vertices (deformed) ----
+        fv0 = pial_faces[f_idx, 0]
+        fv1 = pial_faces[f_idx, 1]
+        fv2 = pial_faces[f_idx, 2]
+        v0x = nodes[fv0, 0] + u_mat[fv0, 0]
+        v0y = nodes[fv0, 1] + u_mat[fv0, 1]
+        v0z = nodes[fv0, 2] + u_mat[fv0, 2]
+        v1x = nodes[fv1, 0] + u_mat[fv1, 0]
+        v1y = nodes[fv1, 1] + u_mat[fv1, 1]
+        v1z = nodes[fv1, 2] + u_mat[fv1, 2]
+        v2x = nodes[fv2, 0] + u_mat[fv2, 0]
+        v2y = nodes[fv2, 1] + u_mat[fv2, 1]
+        v2z = nodes[fv2, 2] + u_mat[fv2, 2]
+
+        # ---- Face geometry: edges, unit normal, bary solve coeffs ----
+        e1x = v1x - v0x;  e1y = v1y - v0y;  e1z = v1z - v0z
+        e2x = v2x - v0x;  e2y = v2y - v0y;  e2z = v2z - v0z
+        nx  = e1y * e2z - e1z * e2y
+        ny  = e1z * e2x - e1x * e2z
+        nz  = e1x * e2y - e1y * e2x
+        area_norm = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if area_norm < 1e-14:
+            return
+        inv_area = 1.0 / area_norm
+        nhx = nx * inv_area
+        nhy = ny * inv_area
+        nhz = nz * inv_area
+        d00 = e1x * e1x + e1y * e1y + e1z * e1z
+        d01 = e1x * e2x + e1y * e2y + e1z * e2z
+        d11 = e2x * e2x + e2y * e2y + e2z * e2z
+        denom = d00 * d11 - d01 * d01
+        if denom < 1e-30:
+            return
+
+        # ---- Face bbox in grid coords, padded by h ----
+        bbox_min_x = v0x
+        if v1x < bbox_min_x: bbox_min_x = v1x
+        if v2x < bbox_min_x: bbox_min_x = v2x
+        bbox_min_y = v0y
+        if v1y < bbox_min_y: bbox_min_y = v1y
+        if v2y < bbox_min_y: bbox_min_y = v2y
+        bbox_min_z = v0z
+        if v1z < bbox_min_z: bbox_min_z = v1z
+        if v2z < bbox_min_z: bbox_min_z = v2z
+        bbox_max_x = v0x
+        if v1x > bbox_max_x: bbox_max_x = v1x
+        if v2x > bbox_max_x: bbox_max_x = v2x
+        bbox_max_y = v0y
+        if v1y > bbox_max_y: bbox_max_y = v1y
+        if v2y > bbox_max_y: bbox_max_y = v2y
+        bbox_max_z = v0z
+        if v1z > bbox_max_z: bbox_max_z = v1z
+        if v2z > bbox_max_z: bbox_max_z = v2z
+
+        cx_lo = int(math.floor((bbox_min_x - h - origin_x) * inv_c))
+        cy_lo = int(math.floor((bbox_min_y - h - origin_y) * inv_c))
+        cz_lo = int(math.floor((bbox_min_z - h - origin_z) * inv_c))
+        cx_hi = int(math.floor((bbox_max_x + h - origin_x) * inv_c))
+        cy_hi = int(math.floor((bbox_max_y + h - origin_y) * inv_c))
+        cz_hi = int(math.floor((bbox_max_z + h - origin_z) * inv_c))
+        if cx_lo < 0: cx_lo = 0
+        if cy_lo < 0: cy_lo = 0
+        if cz_lo < 0: cz_lo = 0
+        if cx_hi >= n_x: cx_hi = n_x - 1
+        if cy_hi >= n_y: cy_hi = n_y - 1
+        if cz_hi >= n_z: cz_hi = n_z - 1
+
+        # ---- Iterate cells in face bbox, then pial nodes in each cell ----
+        nxy = n_x * n_y
+        for cz in range(cz_lo, cz_hi + 1):
+            for cy in range(cy_lo, cy_hi + 1):
+                for cx in range(cx_lo, cx_hi + 1):
+                    cell_id = cx + cy * n_x + cz * nxy
+                    start = cell_starts[cell_id]
+                    end   = cell_starts[cell_id + 1]
+                    for k in range(start, end):
+                        i_idx = sort_order[k]
+                        if not allowed_pairs[i_idx, f_idx]:
+                            continue
+                        p = pial_node_idx[i_idx]
+                        px = nodes[p, 0] + u_mat[p, 0]
+                        py = nodes[p, 1] + u_mat[p, 1]
+                        pz = nodes[p, 2] + u_mat[p, 2]
+                        relx = px - v0x
+                        rely = py - v0y
+                        relz = pz - v0z
+                        d_signed = relx * nhx + rely * nhy + relz * nhz
+                        d_abs = d_signed if d_signed >= 0.0 else -d_signed
+                        if d_abs >= h:
+                            continue
+
+                        foot_x = px - d_signed * nhx
+                        foot_y = py - d_signed * nhy
+                        foot_z = pz - d_signed * nhz
+                        rpx = foot_x - v0x
+                        rpy = foot_y - v0y
+                        rpz = foot_z - v0z
+                        d0p = rpx * e1x + rpy * e1y + rpz * e1z
+                        d1p = rpx * e2x + rpy * e2y + rpz * e2z
+                        u_b = (d11 * d0p - d01 * d1p) / denom
+                        v_b = (d00 * d1p - d01 * d0p) / denom
+                        w_b = 1.0 - u_b - v_b
+                        if u_b < 0.0 or v_b < 0.0 or w_b < 0.0:
+                            continue
+
+                        if mode == 0:
+                            f_mag = 4.0 * K_a2 * (h - 0.5 * d_abs)
+                        else:
+                            f_mag = 2.0 * K_a2 * (h - d_abs)
+                        sign = 1.0 if d_signed > 0.0 else -1.0
+                        Fx = f_mag * sign * nhx
+                        Fy = f_mag * sign * nhy
+                        Fz = f_mag * sign * nhz
+
+                        cuda.atomic.add(f_contact, 3 * p + 0, Fx)
+                        cuda.atomic.add(f_contact, 3 * p + 1, Fy)
+                        cuda.atomic.add(f_contact, 3 * p + 2, Fz)
+                        cuda.atomic.add(f_contact, 3 * fv0 + 0, -w_b * Fx)
+                        cuda.atomic.add(f_contact, 3 * fv0 + 1, -w_b * Fy)
+                        cuda.atomic.add(f_contact, 3 * fv0 + 2, -w_b * Fz)
+                        cuda.atomic.add(f_contact, 3 * fv1 + 0, -u_b * Fx)
+                        cuda.atomic.add(f_contact, 3 * fv1 + 1, -u_b * Fy)
+                        cuda.atomic.add(f_contact, 3 * fv1 + 2, -u_b * Fz)
+                        cuda.atomic.add(f_contact, 3 * fv2 + 0, -v_b * Fx)
+                        cuda.atomic.add(f_contact, 3 * fv2 + 1, -v_b * Fy)
+                        cuda.atomic.add(f_contact, 3 * fv2 + 2, -v_b * Fz)
+
+
+    # -----------------------------------------------------------------------
     # Warm-up: trigger JIT compilation at import time
     # -----------------------------------------------------------------------
 
@@ -376,6 +701,39 @@ if HAS_GPU:
         residual_tet_gpu[blocks, threads](
             elems_t, u_mat_t, mu_f, lam_f, dN_t, vols_t, Fginv_t, R_all_t, ok_all_t)
         scatter_tet_gpu[blocks, threads](R_all_t, dofs_t, R_g_t)
+
+        # --- Warm-up pial_contact_kernel: 1 face, 1 pial node, identity allowed ---
+        pial_idx_c   = cp.zeros(1, dtype=cp.int32)
+        pial_faces_c = cp.zeros((1, 3), dtype=cp.int32)
+        pial_faces_c[0, 1] = 1
+        pial_faces_c[0, 2] = 2
+        allowed_c   = cp.ones((1, 1), dtype=cp.bool_)
+        nodes_c     = cp.zeros((4, 3), dtype=cp.float64)
+        nodes_c[1, 0] = 1.0
+        nodes_c[2, 1] = 1.0
+        nodes_c[3, 2] = 1.0
+        u_mat_c     = cp.zeros((4, 3), dtype=cp.float64)
+        f_contact_c = cp.zeros(12, dtype=cp.float64)
+        pial_contact_kernel[(1, 1), (16, 16)](
+            pial_idx_c, pial_faces_c, allowed_c,
+            nodes_c, u_mat_c, 1.0, 1.0, 0, f_contact_c,
+        )
+
+        # --- Warm-up cell_hash_kernel + pial_contact_hash_kernel ---
+        cell_ids_c    = cp.zeros(1, dtype=cp.int32)
+        cell_hash_kernel[1, 32](
+            pial_idx_c, nodes_c, u_mat_c,
+            0.0, 0.0, 0.0, 1.0, 2, 2, 2, cell_ids_c,
+        )
+        sort_order_c  = cp.zeros(1, dtype=cp.int64)
+        cell_starts_c = cp.zeros(9, dtype=cp.int32)   # n_cells+1 for 2³ grid
+        pial_contact_hash_kernel[1, 32](
+            pial_idx_c, pial_faces_c, allowed_c,
+            sort_order_c, cell_starts_c,
+            nodes_c, u_mat_c,
+            0.0, 0.0, 0.0, 1.0, 2, 2, 2,
+            1.0, 1.0, 0, f_contact_c,
+        )
         cp.cuda.Stream.null.synchronize()
 
     warmup_gpu()

@@ -22,11 +22,20 @@ from .fem import (assemble, assemble_residual, assemble_residual_cst,
                   min_jacobian, precompute_mesh_data, precompute_mesh_data_cst,
                   precompute_growth_inv, make_cst_buffers,
                   compute_strain_energy_cst)
-from .contact import contact_penalty_force, apply_lateral_contact_projection
+from .contact import (
+    contact_penalty_force, apply_lateral_contact_projection,
+    pial_contact_force_3d, precompute_ref_allowed_pairs,
+)
 
 
 J_MIN_SAFE   = 0.1   # minimum det(F_e) allowed during line search
 MAX_LS_ITER  = 12    # max backtracking halvings per Newton step
+
+
+# Legacy contact-mode spellings → current names.
+# Older Simulation checkpoints (and ad-hoc callers) used 'paper' / 'smoothed';
+# both are accepted silently and translated at Simulation.__init__.
+_LEGACY_CONTACT_MODES = {'paper': 'sharp', 'smoothed': 'smooth'}
 
 
 # Fast-interrupt mechanism for DR loops. The default Python signal
@@ -193,6 +202,8 @@ def _explicit_dr_gpu(
     dN_all, vols_or_areas, F_g_inv_all,
     mesh_spacing, K_bulk, tol, max_iter, profile, point_force, pial_node_idx,
     contact_x_boundary=0.0, contact_right_wall=False,
+    pial_faces=None, contact_allowed=None,
+    contact_mode='sharp', contact_algorithm='hash',
     fire=False,
     fire_dt_factor=10.0, fire_N_min=5, fire_f_inc=1.1,
     fire_f_dec=0.5, fire_alpha_0=0.1, fire_f_alpha=0.99,
@@ -218,15 +229,13 @@ def _explicit_dr_gpu(
             fire_f_dec=fire_f_dec, fire_alpha_0=fire_alpha_0, fire_f_alpha=fire_f_alpha,
         )
     if elements.shape[1] == 4:
-        if pial_node_idx is not None:
-            # 3D self-contact is not yet implemented on the GPU path.
-            raise NotImplementedError(
-                "3D self-contact on GPU is not implemented yet. "
-                "Pass pial_node_idx=None or use device='cpu'.")
         return _explicit_dr_tet_gpu(
             nodes, elements, u, mu_field, lam_field, fixed_dofs,
             dN_all, vols_or_areas, F_g_inv_all,
             mesh_spacing, K_bulk, tol, max_iter, profile, point_force,
+            pial_node_idx=pial_node_idx, pial_faces=pial_faces,
+            contact_allowed=contact_allowed, contact_mode=contact_mode,
+            contact_algorithm=contact_algorithm,
             fire=fire,
             fire_dt_factor=fire_dt_factor, fire_N_min=fire_N_min, fire_f_inc=fire_f_inc,
             fire_f_dec=fire_f_dec, fire_alpha_0=fire_alpha_0, fire_f_alpha=fire_f_alpha,
@@ -428,6 +437,8 @@ def _explicit_dr_tet_gpu(
     nodes, elements, u, mu_field, lam_field, fixed_dofs,
     dN_all, vols, F_g_inv_all,
     mesh_spacing, K_bulk, tol, max_iter, profile, point_force,
+    pial_node_idx=None, pial_faces=None, contact_allowed=None,
+    contact_mode='sharp', contact_algorithm='hash',
     fire=False,
     fire_dt_factor=10.0, fire_N_min=5, fire_f_inc=1.1,
     fire_f_dec=0.5, fire_alpha_0=0.1, fire_f_alpha=0.99,
@@ -440,7 +451,10 @@ def _explicit_dr_tet_gpu(
         - mass m = a**3 instead of a**2
         - residual buffer (n_elems, 12); dof table (n_elems, 12)
         - kernels: residual_tet_gpu, scatter_tet_gpu
-        - 3D self-contact is not handled here (deferred per the Phase 2 plan).
+        - 3D self-contact: pial DOFs are transferred GPU→CPU each iter, the
+          node-face penalty is computed via scipy.cKDTree on CPU, and the
+          resulting pial force component is added back to f_gpu. Same
+          pattern as the 2D CST contact path.
     """
     import cupy as cp
     from .kernels_gpu import residual_tet_gpu, scatter_tet_gpu
@@ -484,6 +498,61 @@ def _explicit_dr_tet_gpu(
     u_mat_gpu  = u_gpu.reshape(n_nodes, 3)        # persistent view
 
     _pf_gpu = cp.asarray(point_force) if point_force is not None else None
+
+    # 3D pial self-contact — GPU-native (Tallinen p. 12671).  Reference data
+    # (pial topology, allowed-pairs mask, ref node coords) is transferred
+    # once to the GPU; the contact kernel runs each DR iter alongside
+    # residual_tet_gpu — no CPU round-trip.
+    _contact_active = (
+        pial_node_idx is not None
+        and pial_faces is not None
+        and contact_allowed is not None
+    )
+    if _contact_active:
+        from .kernels_gpu import (
+            pial_contact_kernel, cell_hash_kernel, pial_contact_hash_kernel,
+        )
+        _pial_idx_gpu    = cp.asarray(np.ascontiguousarray(pial_node_idx, dtype=np.int32))
+        _pial_faces_gpu  = cp.asarray(np.ascontiguousarray(pial_faces, dtype=np.int32))
+        _allowed_gpu     = cp.asarray(np.ascontiguousarray(contact_allowed))
+        _nodes_gpu_ref   = cp.asarray(np.ascontiguousarray(nodes))
+        _f_contact_gpu   = cp.zeros(n_dof, dtype=cp.float64)
+        _h_contact       = float(mesh_spacing)        # Tallinen 3D: h = a
+        _K_a2_contact    = float(K_bulk) * float(mesh_spacing) ** 2
+        _mode_int        = 0 if contact_mode == 'sharp' else 1
+        # Brute-force kernel launch config (used by 'brute' fallback)
+        _ct_threads      = (16, 16)
+        _ct_blocks       = (
+            (pial_faces.shape[0]    + _ct_threads[0] - 1) // _ct_threads[0],
+            (pial_node_idx.shape[0] + _ct_threads[1] - 1) // _ct_threads[1],
+        )
+        # Spatial-hash buffers (allocated up-front; size fixed by reference bbox)
+        if contact_algorithm == 'hash':
+            n_pial = int(pial_node_idx.shape[0])
+            n_face = int(pial_faces.shape[0])
+            # Reference-frame bbox of the pial nodes; grow margin generously
+            # so the deformed bbox stays inside the grid even as α grows.
+            _pial_ref       = nodes[pial_node_idx]
+            _bbox_lo_ref    = _pial_ref.min(axis=0)
+            _bbox_hi_ref    = _pial_ref.max(axis=0)
+            _bbox_span      = _bbox_hi_ref - _bbox_lo_ref
+            _grid_margin    = 0.5 * _bbox_span.max() + 10.0 * mesh_spacing
+            _grid_origin    = _bbox_lo_ref - _grid_margin
+            _grid_extent    = _bbox_hi_ref + _grid_margin - _grid_origin
+            _inv_c          = 1.0 / mesh_spacing
+            _n_xyz          = np.maximum(
+                np.ceil(_grid_extent / mesh_spacing).astype(np.int64), 1)
+            n_cells_total   = int(_n_xyz[0] * _n_xyz[1] * _n_xyz[2])
+            _origin_x       = float(_grid_origin[0])
+            _origin_y       = float(_grid_origin[1])
+            _origin_z       = float(_grid_origin[2])
+            _n_x, _n_y, _n_z = int(_n_xyz[0]), int(_n_xyz[1]), int(_n_xyz[2])
+            _cell_ids_gpu    = cp.empty(n_pial, dtype=cp.int32)
+            _cell_ids_range  = cp.arange(n_cells_total + 1, dtype=cp.int32)
+            _hash_threads    = 128
+            _hash_blocks     = (n_pial + _hash_threads - 1) // _hash_threads
+            _hashq_threads   = 128
+            _hashq_blocks    = (n_face + _hashq_threads - 1) // _hashq_threads
 
     # FIRE state
     if fire:
@@ -556,6 +625,41 @@ def _explicit_dr_tet_gpu(
                 f_gpu = f_gpu + _pf_gpu
             f_gpu[_fixed_gpu] = 0.0
 
+            # 3D pial self-contact (Tallinen p. 12671) — fully on GPU.
+            if _contact_active:
+                if profile: t0_c = time.perf_counter()
+                _f_contact_gpu[:] = 0.0
+                if contact_algorithm == 'hash':
+                    # 1. hash pial nodes into cells (deformed positions)
+                    cell_hash_kernel[_hash_blocks, _hash_threads](
+                        _pial_idx_gpu, _nodes_gpu_ref, u_mat_gpu,
+                        _origin_x, _origin_y, _origin_z, _inv_c,
+                        _n_x, _n_y, _n_z, _cell_ids_gpu,
+                    )
+                    # 2. sort + searchsorted → per-cell start offsets
+                    _sort_order  = cp.argsort(_cell_ids_gpu)
+                    _sorted_ids  = _cell_ids_gpu[_sort_order]
+                    _cell_starts = cp.searchsorted(
+                        _sorted_ids, _cell_ids_range).astype(cp.int32)
+                    # 3. query kernel: 1 thread / face
+                    pial_contact_hash_kernel[_hashq_blocks, _hashq_threads](
+                        _pial_idx_gpu, _pial_faces_gpu, _allowed_gpu,
+                        _sort_order, _cell_starts,
+                        _nodes_gpu_ref, u_mat_gpu,
+                        _origin_x, _origin_y, _origin_z, _inv_c,
+                        _n_x, _n_y, _n_z,
+                        _h_contact, _K_a2_contact, _mode_int, _f_contact_gpu,
+                    )
+                else:   # 'brute' — all-pairs scan
+                    pial_contact_kernel[_ct_blocks, _ct_threads](
+                        _pial_idx_gpu, _pial_faces_gpu, _allowed_gpu,
+                        _nodes_gpu_ref, u_mat_gpu,
+                        _h_contact, _K_a2_contact, _mode_int, _f_contact_gpu,
+                    )
+                f_gpu += _f_contact_gpu          # in-place; avoids alloc
+                f_gpu[_fixed_gpu] = 0.0
+                if profile: _tick("contact", t0_c)
+
             if fire:
                 v_gpu += force_coeff * f_gpu
                 v_gpu[_fixed_gpu] = 0.0
@@ -615,6 +719,10 @@ def explicit_dr(
     device: str = 'cpu',
     contact_x_boundary: float = 0.0,
     contact_right_wall: bool = False,
+    pial_faces: np.ndarray | None = None,
+    contact_allowed: np.ndarray | None = None,
+    contact_mode: str = 'sharp',
+    contact_algorithm: str = 'hash',
     fire: bool = False,
     fire_dt_factor: float = 10.0,
     fire_N_min: int = 5,
@@ -666,6 +774,8 @@ def explicit_dr(
             dN_all, vols_or_areas, F_g_inv_all,
             mesh_spacing, K_bulk, tol, max_iter, profile, point_force, pial_node_idx,
             contact_x_boundary=contact_x_boundary, contact_right_wall=contact_right_wall,
+            pial_faces=pial_faces, contact_allowed=contact_allowed,
+            contact_mode=contact_mode, contact_algorithm=contact_algorithm,
             fire=fire,
             fire_dt_factor=fire_dt_factor, fire_N_min=fire_N_min, fire_f_inc=fire_f_inc,
             fire_f_dec=fire_f_dec, fire_alpha_0=fire_alpha_0, fire_f_alpha=fire_f_alpha,
@@ -790,12 +900,18 @@ def explicit_dr(
                 f_total += point_force
             f_total[fixed_dofs] = 0.0
 
-            # Contact penalty (Tallinen: E_c = 4Ka²(h−d)²/h, h=a/3)
+            # Contact penalty: 2D uses Tallinen's wall projection;
+            # 3D uses node-face penalty (Tallinen 2014, p. 12671).
             if pial_node_idx is not None:
                 if profile: t0_c = time.perf_counter()
-                f_total += contact_penalty_force(
-                    pial_node_idx, nodes, u, mesh_spacing, K_bulk,
-                    x_boundary=contact_x_boundary, right_wall=contact_right_wall)
+                if is_cst:
+                    f_total += contact_penalty_force(
+                        pial_node_idx, nodes, u, mesh_spacing, K_bulk,
+                        x_boundary=contact_x_boundary, right_wall=contact_right_wall)
+                elif pial_faces is not None and contact_allowed is not None:
+                    f_total += pial_contact_force_3d(
+                        pial_node_idx, pial_faces, contact_allowed,
+                        nodes, u, mesh_spacing, K_bulk, mode=contact_mode)
                 if profile: _tick("contact", t0_c)
 
             if fire:
@@ -951,6 +1067,10 @@ class Simulation:
         pial_node_idx: np.ndarray | None = None,
         contact_x_boundary: float = 0.0,
         contact_right_wall: bool = False,
+        pial_faces: np.ndarray | None = None,
+        contact_mode: str = 'sharp',
+        contact_r_excl: float | None = None,
+        contact_algorithm: str = 'hash',
         g_perturb: float = 0.0,
         g_perturb_seed: int = 0,
         plane_strain_growth: bool = True,
@@ -965,6 +1085,15 @@ class Simulation:
         self.pial_node_idx = pial_node_idx
         self.contact_x_boundary = contact_x_boundary
         self.contact_right_wall = contact_right_wall
+        self.pial_faces = pial_faces
+        # Accept legacy contact-mode spellings from old checkpoints
+        # ('paper' / 'smoothed' were the names before the sharp/smooth rename).
+        self.contact_mode = _LEGACY_CONTACT_MODES.get(contact_mode, contact_mode)
+        self.contact_r_excl = contact_r_excl
+        if contact_algorithm not in ('hash', 'brute'):
+            raise ValueError(
+                f"contact_algorithm must be 'hash' or 'brute', got {contact_algorithm!r}")
+        self.contact_algorithm = contact_algorithm
         self.plane_strain_growth = plane_strain_growth
 
         self.is_cst = (elements.shape[1] == 3)
@@ -983,6 +1112,30 @@ class Simulation:
             self.dN_all, self.vols, self.normals = precompute_mesh_data(
                 self.nodes, self.elements, normals=elem_normals)
         print(f"  Done. {len(self.elements)} elements, {self.nodes.shape[0]} nodes.")
+
+        # 3D self-contact: precompute the reference-frame allowed-pair mask
+        # once so the per-iter contact call only does the spatial query.
+        self.contact_allowed = None
+        # GPU-side mirrors (created lazily when device='gpu' is first used)
+        self.contact_pial_idx_gpu = None
+        self.contact_pial_faces_gpu = None
+        self.contact_allowed_gpu  = None
+        self.contact_nodes_gpu    = None
+        if (not self.is_cst
+                and self.pial_node_idx is not None
+                and self.pial_faces is not None):
+            r_excl = (5.0 * self.mesh_spacing
+                      if self.contact_r_excl is None else self.contact_r_excl)
+            self.contact_r_excl = r_excl
+            print(f"  Precomputing contact allowed-pairs mask "
+                  f"(r_excl={r_excl:.4f}, n_pial={len(self.pial_node_idx)}, "
+                  f"n_face={len(self.pial_faces)})...")
+            self.contact_allowed = precompute_ref_allowed_pairs(
+                self.nodes, self.pial_node_idx, self.pial_faces, r_excl)
+            n_allowed = int(self.contact_allowed.sum())
+            n_total   = self.contact_allowed.size
+            print(f"  Allowed (node, face) pairs: {n_allowed}/{n_total} "
+                  f"({100*n_allowed/n_total:.1f}%)")
 
         # g-field shape with optional random perturbation (Tallinen: noise in g field)
         self.g_shape = g_field_shape
@@ -1039,6 +1192,10 @@ class Simulation:
             # Optional arrays — empty sentinel for None
             g_shape=self.g_shape if self.g_shape is not None else np.array([]),
             pial_node_idx=self.pial_node_idx if self.pial_node_idx is not None else np.array([], dtype=np.int64),
+            pial_faces=self.pial_faces if self.pial_faces is not None else np.zeros((0, 3), dtype=np.int64),
+            contact_mode=self.contact_mode,
+            contact_r_excl=self.contact_r_excl if self.contact_r_excl is not None else -1.0,
+            contact_algorithm=self.contact_algorithm,
             # Precomputed normals (so the loaded sim re-derives dN/vols
             # consistently regardless of how original elem_normals was set)
             normals=self.normals,
@@ -1053,6 +1210,8 @@ class Simulation:
         data = np.load(path, allow_pickle=False)
         g_shape_saved = data['g_shape']
         pial_idx_saved = data['pial_node_idx']
+        pial_faces_saved = data['pial_faces'] if 'pial_faces' in data.files else np.zeros((0, 3), dtype=np.int64)
+        r_excl_saved = float(data['contact_r_excl']) if 'contact_r_excl' in data.files else -1.0
 
         sim = cls(
             nodes=data['nodes'],
@@ -1066,6 +1225,10 @@ class Simulation:
             elem_normals=data['normals'],
             g_field_shape=g_shape_saved if g_shape_saved.size > 0 else None,
             pial_node_idx=pial_idx_saved if pial_idx_saved.size > 0 else None,
+            pial_faces=pial_faces_saved if pial_faces_saved.size > 0 else None,
+            contact_mode=str(data['contact_mode']) if 'contact_mode' in data.files else 'sharp',
+            contact_r_excl=r_excl_saved if r_excl_saved > 0 else None,
+            contact_algorithm=str(data['contact_algorithm']) if 'contact_algorithm' in data.files else 'hash',
             contact_x_boundary=float(data['contact_x_boundary']),
             contact_right_wall=bool(data['contact_right_wall']),
             plane_strain_growth=bool(data['plane_strain_growth']) if 'plane_strain_growth' in data.files else True,
@@ -1184,6 +1347,10 @@ class Simulation:
                             device=device,
                             contact_x_boundary=self.contact_x_boundary,
                             contact_right_wall=self.contact_right_wall,
+                            pial_faces=self.pial_faces,
+                            contact_allowed=self.contact_allowed,
+                            contact_mode=self.contact_mode,
+                            contact_algorithm=self.contact_algorithm,
                             fire=fire,
                             fire_dt_factor=fire_dt_factor, fire_N_min=fire_N_min,
                             fire_f_inc=fire_f_inc, fire_f_dec=fire_f_dec,
@@ -1248,6 +1415,10 @@ def run(
     pial_node_idx: np.ndarray | None = None,
     contact_x_boundary: float = 0.0,
     contact_right_wall: bool = False,
+    pial_faces: np.ndarray | None = None,
+    contact_mode: str = 'sharp',
+    contact_r_excl: float | None = None,
+    contact_algorithm: str = 'hash',
     point_force_dof: int | None = None,
     point_force_magnitude: float = 0.0,
     point_force_steps: int = 5,
@@ -1285,6 +1456,10 @@ def run(
         pial_node_idx=pial_node_idx,
         contact_x_boundary=contact_x_boundary,
         contact_right_wall=contact_right_wall,
+        pial_faces=pial_faces,
+        contact_mode=contact_mode,
+        contact_r_excl=contact_r_excl,
+        contact_algorithm=contact_algorithm,
         g_perturb=g_perturb, g_perturb_seed=g_perturb_seed,
         plane_strain_growth=plane_strain_growth,
     )
