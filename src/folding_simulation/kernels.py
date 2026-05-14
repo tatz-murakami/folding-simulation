@@ -482,6 +482,20 @@ def scatter_cst(R_all, dofs_all, R_global):
             R_global[dofs_all[e, ai]] += R_all[e, ai]
 
 
+@nb.njit(cache=True)
+def precompute_dofs_tet(elements, n_nodes):
+    """Precompute per-element DOF index table for tet mesh (3 DOFs/node)."""
+    n_elems = elements.shape[0]
+    dofs_all = np.empty((n_elems, 12), dtype=np.int32)
+    for e in range(n_elems):
+        for a in range(4):
+            nd = elements[e, a]
+            dofs_all[e, 3*a]     = 3*nd
+            dofs_all[e, 3*a + 1] = 3*nd + 1
+            dofs_all[e, 3*a + 2] = 3*nd + 2
+    return dofs_all
+
+
 # ---------------------------------------------------------------------------
 # Residual-only loop — parallel, no stiffness matrix (explicit solver, tet)
 # ---------------------------------------------------------------------------

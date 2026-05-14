@@ -190,6 +190,53 @@ def newton_raphson(
 
 def _explicit_dr_gpu(
     nodes, elements, u, mu_field, lam_field, fixed_dofs,
+    dN_all, vols_or_areas, F_g_inv_all,
+    mesh_spacing, K_bulk, tol, max_iter, profile, point_force, pial_node_idx,
+    contact_x_boundary=0.0, contact_right_wall=False,
+    fire=False,
+    fire_dt_factor=10.0, fire_N_min=5, fire_f_inc=1.1,
+    fire_f_dec=0.5, fire_alpha_0=0.1, fire_f_alpha=0.99,
+):
+    """Dispatcher: choose the CST or tet GPU body by element-type."""
+    try:
+        import cupy  # noqa: F401  — just for the import-side-effect check
+    except ImportError as e:
+        raise RuntimeError(
+            "device='gpu' requested but CuPy is not installed. "
+            "Install with `uv add cupy-cuda12x` (CUDA 12.x) or "
+            "`uv add cupy-cuda11x` (CUDA 11.x). "
+            "Pass device='cpu' to run on CPU instead."
+        ) from e
+    if elements.shape[1] == 3:
+        return _explicit_dr_cst_gpu(
+            nodes, elements, u, mu_field, lam_field, fixed_dofs,
+            dN_all, vols_or_areas, F_g_inv_all,
+            mesh_spacing, K_bulk, tol, max_iter, profile, point_force, pial_node_idx,
+            contact_x_boundary=contact_x_boundary, contact_right_wall=contact_right_wall,
+            fire=fire,
+            fire_dt_factor=fire_dt_factor, fire_N_min=fire_N_min, fire_f_inc=fire_f_inc,
+            fire_f_dec=fire_f_dec, fire_alpha_0=fire_alpha_0, fire_f_alpha=fire_f_alpha,
+        )
+    if elements.shape[1] == 4:
+        if pial_node_idx is not None:
+            # 3D self-contact is not yet implemented on the GPU path.
+            raise NotImplementedError(
+                "3D self-contact on GPU is not implemented yet. "
+                "Pass pial_node_idx=None or use device='cpu'.")
+        return _explicit_dr_tet_gpu(
+            nodes, elements, u, mu_field, lam_field, fixed_dofs,
+            dN_all, vols_or_areas, F_g_inv_all,
+            mesh_spacing, K_bulk, tol, max_iter, profile, point_force,
+            fire=fire,
+            fire_dt_factor=fire_dt_factor, fire_N_min=fire_N_min, fire_f_inc=fire_f_inc,
+            fire_f_dec=fire_f_dec, fire_alpha_0=fire_alpha_0, fire_f_alpha=fire_f_alpha,
+        )
+    raise ValueError(
+        f"Unsupported element type: shape[1]={elements.shape[1]} (expected 3 or 4)")
+
+
+def _explicit_dr_cst_gpu(
+    nodes, elements, u, mu_field, lam_field, fixed_dofs,
     dN_all, areas, F_g_inv_all,
     mesh_spacing, K_bulk, tol, max_iter, profile, point_force, pial_node_idx,
     contact_x_boundary=0.0, contact_right_wall=False,
@@ -377,6 +424,177 @@ def _explicit_dr_gpu(
         _signal.signal(_signal.SIGINT, _old_sigint)
 
 
+def _explicit_dr_tet_gpu(
+    nodes, elements, u, mu_field, lam_field, fixed_dofs,
+    dN_all, vols, F_g_inv_all,
+    mesh_spacing, K_bulk, tol, max_iter, profile, point_force,
+    fire=False,
+    fire_dt_factor=10.0, fire_N_min=5, fire_f_inc=1.1,
+    fire_f_dec=0.5, fire_alpha_0=0.1, fire_f_alpha=0.99,
+):
+    """
+    GPU implementation of explicit DR for linear tetrahedra (3D).
+
+    Structural mirror of `_explicit_dr_cst_gpu` with the tet-specific changes:
+        - 3 DOFs/node (u_mat is (n_nodes, 3); n_dof = 3 * n_nodes)
+        - mass m = a**3 instead of a**2
+        - residual buffer (n_elems, 12); dof table (n_elems, 12)
+        - kernels: residual_tet_gpu, scatter_tet_gpu
+        - 3D self-contact is not handled here (deferred per the Phase 2 plan).
+    """
+    import cupy as cp
+    from .kernels_gpu import residual_tet_gpu, scatter_tet_gpu
+
+    n_elems = elements.shape[0]
+    n_nodes = nodes.shape[0]
+    n_dof   = 3 * n_nodes
+
+    # DR parameters
+    a             = mesh_spacing
+    dt            = 0.05 * a / np.sqrt(K_bulk)
+    m             = a ** 3
+    damping_coeff = 1.0 - 10.0 * dt
+    force_coeff   = dt / m
+
+    # Precompute DOF table
+    from .kernels import precompute_dofs_tet
+    elems_i32 = np.ascontiguousarray(elements, dtype=np.int32)
+    dofs_cpu  = precompute_dofs_tet(elems_i32, n_nodes)
+
+    # CUDA launch config
+    threads = 256
+    blocks  = (n_elems + threads - 1) // threads
+
+    # ---- Transfer static arrays to GPU once ----
+    _elems_gpu = cp.asarray(elems_i32)
+    _mu_gpu    = cp.asarray(np.ascontiguousarray(mu_field))
+    _lam_gpu   = cp.asarray(np.ascontiguousarray(lam_field))
+    _dN_gpu    = cp.asarray(np.ascontiguousarray(dN_all))
+    _vols_gpu  = cp.asarray(np.ascontiguousarray(vols))
+    _Fginv_gpu = cp.asarray(np.ascontiguousarray(F_g_inv_all))
+    _dofs_gpu  = cp.asarray(dofs_cpu)
+    _fixed_gpu = cp.asarray(fixed_dofs)
+
+    # ---- Dynamic arrays — stay on GPU ----
+    u_gpu      = cp.asarray(u.copy())
+    v_gpu      = cp.zeros(n_dof, dtype=cp.float64)
+    _R_all_gpu = cp.zeros((n_elems, 12), dtype=cp.float64)
+    _R_g_gpu   = cp.zeros(n_dof, dtype=cp.float64)
+    _ok_gpu    = cp.ones(n_elems, dtype=cp.bool_)
+    u_mat_gpu  = u_gpu.reshape(n_nodes, 3)        # persistent view
+
+    _pf_gpu = cp.asarray(point_force) if point_force is not None else None
+
+    # FIRE state
+    if fire:
+        fire_dt_max   = fire_dt_factor * dt
+        fire_alpha    = fire_alpha_0
+        fire_n_steps  = 0
+        fire_n_resets = 0
+
+    res_norm_0 = None
+    rel_res    = 1.0
+
+    global _dr_interrupted
+    _dr_interrupted = False
+    _old_sigint = _signal.signal(_signal.SIGINT, _dr_sigint_handler)
+    try:
+        for iteration in range(max_iter):
+            if _dr_interrupted:
+                raise KeyboardInterrupt(
+                    f"DR (GPU tet) interrupted at iter {iteration} "
+                    f"(rel_res={rel_res**0.5:.2e})"
+                )
+
+            # Residual assembly
+            if profile: t0 = time.perf_counter()
+            _R_g_gpu[:] = 0.0
+            _ok_gpu[:]  = True
+            if profile: _tick("zero_buffers", t0)
+
+            if profile: t0 = time.perf_counter()
+            residual_tet_gpu[blocks, threads](
+                _elems_gpu, u_mat_gpu, _mu_gpu, _lam_gpu,
+                _dN_gpu, _vols_gpu, _Fginv_gpu, _R_all_gpu, _ok_gpu)
+            if profile: _tick("kernel_residual", t0)
+
+            if not bool(_ok_gpu.all()):
+                return cp.asnumpy(u_gpu), False
+
+            if profile: t0 = time.perf_counter()
+            scatter_tet_gpu[blocks, threads](_R_all_gpu, _dofs_gpu, _R_g_gpu)
+            if profile: _tick("scatter", t0)
+
+            # BCs
+            if profile: t0 = time.perf_counter()
+            _R_g_gpu[_fixed_gpu] = 0.0
+            if profile: _tick("bc_apply", t0)
+
+            # Convergence check
+            if profile: t0 = time.perf_counter()
+            res_sq = float(cp.dot(_R_g_gpu, _R_g_gpu))
+            if profile: _tick("norm", t0)
+
+            if not np.isfinite(res_sq):
+                return cp.asnumpy(u_gpu), False
+
+            if res_norm_0 is None:
+                res_norm_0 = res_sq if res_sq > 1e-28 else 1.0
+
+            rel_res = res_sq / res_norm_0
+            if rel_res < tol * tol:
+                if iteration > 0:
+                    tag = f" FIRE n_resets={fire_n_resets}" if fire else ""
+                    print(f"    DR (GPU tet) converged in {iteration} iters "
+                          f"(rel_res={rel_res**0.5:.2e}{tag})")
+                return cp.asnumpy(u_gpu), True
+
+            # Velocity + position update
+            if profile: t0 = time.perf_counter()
+            f_gpu = -_R_g_gpu
+            if _pf_gpu is not None:
+                f_gpu = f_gpu + _pf_gpu
+            f_gpu[_fixed_gpu] = 0.0
+
+            if fire:
+                v_gpu += force_coeff * f_gpu
+                v_gpu[_fixed_gpu] = 0.0
+                P = float(cp.dot(f_gpu, v_gpu))
+                if P > 0:
+                    v_norm = float(cp.dot(v_gpu, v_gpu)) ** 0.5
+                    f_norm = float(cp.dot(f_gpu, f_gpu)) ** 0.5
+                    if f_norm > 0:
+                        v_gpu *= (1.0 - fire_alpha)
+                        v_gpu += (fire_alpha * v_norm / f_norm) * f_gpu
+                        v_gpu[_fixed_gpu] = 0.0
+                    if fire_n_steps >= fire_N_min:
+                        dt = min(dt * fire_f_inc, fire_dt_max)
+                        force_coeff = dt / m
+                        fire_alpha *= fire_f_alpha
+                    fire_n_steps += 1
+                else:
+                    v_gpu[:] = 0.0
+                    dt *= fire_f_dec
+                    force_coeff = dt / m
+                    fire_alpha = fire_alpha_0
+                    fire_n_steps = 0
+                    fire_n_resets += 1
+            else:
+                v_gpu *= damping_coeff
+                v_gpu += force_coeff * f_gpu
+                v_gpu[_fixed_gpu] = 0.0
+
+            u_gpu += dt * v_gpu
+            if profile: _tick("velocity_update", t0)
+
+        tag = f" FIRE n_resets={fire_n_resets}" if fire else ""
+        print(f"    WARNING: DR (GPU tet) max_iter={max_iter} reached "
+              f"(rel_res={rel_res**0.5:.2e}{tag})")
+        return cp.asnumpy(u_gpu), True
+    finally:
+        _signal.signal(_signal.SIGINT, _old_sigint)
+
+
 def explicit_dr(
     nodes: np.ndarray,
     elements: np.ndarray,
@@ -443,8 +661,6 @@ def explicit_dr(
 
     # Dispatch to GPU path early — avoids duplicating the parameter setup below
     if device == 'gpu':
-        if not is_cst:
-            raise ValueError("GPU path only supported for CST elements (2D).")
         return _explicit_dr_gpu(
             nodes, elements, u, mu_field, lam_field, fixed_dofs,
             dN_all, vols_or_areas, F_g_inv_all,
@@ -737,6 +953,7 @@ class Simulation:
         contact_right_wall: bool = False,
         g_perturb: float = 0.0,
         g_perturb_seed: int = 0,
+        plane_strain_growth: bool = True,
     ):
         self.elements = elements
         self.cortex_mask = cortex_mask
@@ -748,6 +965,7 @@ class Simulation:
         self.pial_node_idx = pial_node_idx
         self.contact_x_boundary = contact_x_boundary
         self.contact_right_wall = contact_right_wall
+        self.plane_strain_growth = plane_strain_growth
 
         self.is_cst = (elements.shape[1] == 3)
         self.dof_per_node = 2 if self.is_cst else 3
@@ -817,6 +1035,7 @@ class Simulation:
             K_bulk=self.K_bulk,
             contact_x_boundary=self.contact_x_boundary,
             contact_right_wall=self.contact_right_wall,
+            plane_strain_growth=self.plane_strain_growth,
             # Optional arrays — empty sentinel for None
             g_shape=self.g_shape if self.g_shape is not None else np.array([]),
             pial_node_idx=self.pial_node_idx if self.pial_node_idx is not None else np.array([], dtype=np.int64),
@@ -849,6 +1068,7 @@ class Simulation:
             pial_node_idx=pial_idx_saved if pial_idx_saved.size > 0 else None,
             contact_x_boundary=float(data['contact_x_boundary']),
             contact_right_wall=bool(data['contact_right_wall']),
+            plane_strain_growth=bool(data['plane_strain_growth']) if 'plane_strain_growth' in data.files else True,
             g_perturb=0.0,   # perturbation already baked into g_shape_saved
         )
         sim.u = data['u'].copy()
@@ -937,7 +1157,8 @@ class Simulation:
                         g_field = np.ones(len(self.elements))
                         g_field[self.cortex_mask] = g_target
 
-                    F_g_inv_all = precompute_growth_inv(g_field, self.normals)
+                    F_g_inv_all = precompute_growth_inv(
+                        g_field, self.normals, plane_strain=self.plane_strain_growth)
 
                     print(f"Step {self.step}  g={g_target:.4f}" +
                           (f"  [halved x{halving}]" if halving > 0 else ""))
@@ -1032,6 +1253,7 @@ def run(
     point_force_steps: int = 5,
     g_perturb: float = 0.0,
     g_perturb_seed: int = 0,
+    plane_strain_growth: bool = True,
     device: str = 'cpu',
     fire: bool = False,
     fire_dt_factor: float = 10.0,
@@ -1064,6 +1286,7 @@ def run(
         contact_x_boundary=contact_x_boundary,
         contact_right_wall=contact_right_wall,
         g_perturb=g_perturb, g_perturb_seed=g_perturb_seed,
+        plane_strain_growth=plane_strain_growth,
     )
     return sim.run(
         g_max=g_max, n_steps=n_steps, tol=tol, max_iter=max_iter,

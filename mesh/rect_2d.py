@@ -68,7 +68,12 @@ def generate_cst(
     def node_idx(iy, ix):
         return iy * (nx + 1) + ix
 
-    # Crossed triangles: each rectangle → 2 triangles
+    # Alternating-diagonal triangulation (checkerboard pattern): rectangles
+    # where (ix+iy) is even use diagonal a–c; odd use diagonal b–d.
+    # This makes the mesh reflection-symmetric under x↔−x for centered
+    # rectangular domains, so a point-force symmetry breaker can actually
+    # drive the fold direction (a uniform-diagonal mesh swamps small
+    # perturbations with its own structural anisotropy).
     triangles = []
     for iy in range(ny):
         for ix in range(nx):
@@ -76,8 +81,12 @@ def generate_cst(
             b = node_idx(iy,   ix + 1)
             c = node_idx(iy+1, ix + 1)
             d = node_idx(iy+1, ix)
-            triangles.append([a, b, c])
-            triangles.append([a, c, d])
+            if (ix + iy) % 2 == 0:
+                triangles.append([a, b, c])
+                triangles.append([a, c, d])
+            else:
+                triangles.append([a, b, d])
+                triangles.append([b, c, d])
 
     elements = np.array(triangles, dtype=int)
     elements = _fix_orientations_2d(nodes, elements)
@@ -181,6 +190,67 @@ def corner_pial_dof_cst(
     pial = pial_node_indices_cst(nodes_2d, depth)
     node = pial[0] if side == 'left' else pial[-1]
     return 2 * node + direction
+
+
+def extract_line_cst(
+    nodes: np.ndarray,
+    u: np.ndarray,
+    nx: int,
+    ny: int,
+    T: float,
+    depth_factor: float = 10.0,
+    *,
+    column: int | None = None,
+    row: int | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Extract a vertical or horizontal line of nodes from a CST rect mesh,
+    returning reference coords, deformed coords, and a gray-matter mask.
+
+    Exactly one of `column` or `row` must be given.
+
+    Parameters
+    ----------
+    nodes        : (n_nodes, 2) reference coordinates from generate_cst
+    u            : (n_dof,) or (n_nodes, 2) displacement field — typically a
+                   single entry from sim.snapshots or sim.u
+    nx, ny       : element counts used when building the mesh
+    T            : cortical thickness
+    depth_factor : total depth as multiple of T (Tallinen: 10)
+    column       : ix ∈ [0, nx] — the i-th vertical line, bottom → top
+    row          : iy ∈ [0, ny] — the i-th horizontal line, left → right
+
+    Returns
+    -------
+    orig_xy  : (n_line, 2) reference coordinates of the line
+    final_xy : (n_line, 2) deformed coordinates (= orig_xy + u[idx])
+    is_gray  : (n_line,) bool — True where node sits in the cortex
+               (y_ref > depth_factor*T - T). Strict `>` matches the rule
+               used for `cortex_mask` in generate_cst.
+    """
+    if (column is None) == (row is None):
+        raise ValueError("Exactly one of `column` or `row` must be given.")
+
+    nx_nodes = nx + 1
+    ny_nodes = ny + 1
+
+    if column is not None:
+        if not 0 <= column <= nx:
+            raise ValueError(f"column must be in [0, {nx}], got {column}")
+        idx = np.arange(ny_nodes) * nx_nodes + column
+    else:
+        if not 0 <= row <= ny:
+            raise ValueError(f"row must be in [0, {ny}], got {row}")
+        idx = row * nx_nodes + np.arange(nx_nodes)
+
+    u2 = np.asarray(u).reshape(-1, 2)
+    orig_xy  = nodes[idx]
+    final_xy = orig_xy + u2[idx]
+
+    depth   = depth_factor * T
+    is_gray = orig_xy[:, 1] > (depth - T)
+
+    return orig_xy, final_xy, is_gray
 
 
 def generate(
