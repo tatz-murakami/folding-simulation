@@ -15,6 +15,7 @@ increment is halved and retried up to max_step_halvings times.
 """
 
 import time
+import signal as _signal
 import numpy as np
 from pypardiso import spsolve
 from .fem import (assemble, assemble_residual, assemble_residual_cst,
@@ -26,6 +27,18 @@ from .contact import contact_penalty_force, apply_lateral_contact_projection
 
 J_MIN_SAFE   = 0.1   # minimum det(F_e) allowed during line search
 MAX_LS_ITER  = 12    # max backtracking halvings per Newton step
+
+
+# Fast-interrupt mechanism for DR loops. The default Python signal
+# handling can be delayed by 5–10s+ when CuPy/CUDA kernels are queued
+# (especially in Jupyter). A custom SIGINT handler that just flips a
+# flag, polled once per DR iteration, gives ≤1-iter acknowledgement.
+_dr_interrupted = False
+
+
+def _dr_sigint_handler(signum, frame):
+    global _dr_interrupted
+    _dr_interrupted = True
 
 
 def apply_boundary_conditions(K, R: np.ndarray, fixed_dofs: np.ndarray):
@@ -251,103 +264,117 @@ def _explicit_dr_gpu(
     res_norm_0 = None
     rel_res    = 1.0
 
-    for iteration in range(max_iter):
-        # ---- Residual assembly on GPU ----
-        if profile: t0 = time.perf_counter()
-        _R_g_gpu[:] = 0.0
-        _ok_gpu[:]  = True
-        if profile: _tick("zero_buffers", t0)
+    # Install fast-interrupt handler so Ctrl-C is acknowledged within one
+    # iteration (~2-3 ms) instead of the default 5-10s+ when CuPy kernels
+    # are queued. Restored in the matching `finally`.
+    global _dr_interrupted
+    _dr_interrupted = False
+    _old_sigint = _signal.signal(_signal.SIGINT, _dr_sigint_handler)
+    try:
+        for iteration in range(max_iter):
+            if _dr_interrupted:
+                raise KeyboardInterrupt(
+                    f"DR (GPU) interrupted at iter {iteration} "
+                    f"(rel_res={rel_res**0.5:.2e})"
+                )
+            # ---- Residual assembly on GPU ----
+            if profile: t0 = time.perf_counter()
+            _R_g_gpu[:] = 0.0
+            _ok_gpu[:]  = True
+            if profile: _tick("zero_buffers", t0)
 
-        if profile: t0 = time.perf_counter()
-        residual_cst_gpu[blocks, threads](
-            _elems_gpu, u_mat_gpu, _mu_gpu, _lam_gpu,
-            _dN_gpu, _areas_gpu, _Fginv_gpu, _R_all_gpu, _ok_gpu)
-        if profile: _tick("kernel_residual", t0)
+            if profile: t0 = time.perf_counter()
+            residual_cst_gpu[blocks, threads](
+                _elems_gpu, u_mat_gpu, _mu_gpu, _lam_gpu,
+                _dN_gpu, _areas_gpu, _Fginv_gpu, _R_all_gpu, _ok_gpu)
+            if profile: _tick("kernel_residual", t0)
 
-        if not bool(_ok_gpu.all()):
-            return cp.asnumpy(u_gpu), False
+            if not bool(_ok_gpu.all()):
+                return cp.asnumpy(u_gpu), False
 
-        if profile: t0 = time.perf_counter()
-        scatter_cst_gpu[blocks, threads](_R_all_gpu, _dofs_gpu, _R_g_gpu)
-        if profile: _tick("scatter", t0)
+            if profile: t0 = time.perf_counter()
+            scatter_cst_gpu[blocks, threads](_R_all_gpu, _dofs_gpu, _R_g_gpu)
+            if profile: _tick("scatter", t0)
 
-        # ---- Apply BCs ----
-        if profile: t0 = time.perf_counter()
-        _R_g_gpu[_fixed_gpu] = 0.0
-        if profile: _tick("bc_apply", t0)
+            # ---- Apply BCs ----
+            if profile: t0 = time.perf_counter()
+            _R_g_gpu[_fixed_gpu] = 0.0
+            if profile: _tick("bc_apply", t0)
 
-        # ---- Convergence check ----
-        if profile: t0 = time.perf_counter()
-        res_sq = float(cp.dot(_R_g_gpu, _R_g_gpu))
-        if profile: _tick("norm", t0)
+            # ---- Convergence check ----
+            if profile: t0 = time.perf_counter()
+            res_sq = float(cp.dot(_R_g_gpu, _R_g_gpu))
+            if profile: _tick("norm", t0)
 
-        if not np.isfinite(res_sq):
-            return cp.asnumpy(u_gpu), False
+            if not np.isfinite(res_sq):
+                return cp.asnumpy(u_gpu), False
 
-        if res_norm_0 is None:
-            res_norm_0 = res_sq if res_sq > 1e-28 else 1.0
+            if res_norm_0 is None:
+                res_norm_0 = res_sq if res_sq > 1e-28 else 1.0
 
-        rel_res = res_sq / res_norm_0
-        if rel_res < tol * tol:
-            if iteration > 0:
-                tag = f" FIRE n_resets={fire_n_resets}" if fire else ""
-                print(f"    DR (GPU) converged in {iteration} iters "
-                      f"(rel_res={rel_res**0.5:.2e}{tag})")
-            return cp.asnumpy(u_gpu), True
+            rel_res = res_sq / res_norm_0
+            if rel_res < tol * tol:
+                if iteration > 0:
+                    tag = f" FIRE n_resets={fire_n_resets}" if fire else ""
+                    print(f"    DR (GPU) converged in {iteration} iters "
+                          f"(rel_res={rel_res**0.5:.2e}{tag})")
+                return cp.asnumpy(u_gpu), True
 
-        # ---- Velocity + position update on GPU ----
-        if profile: t0 = time.perf_counter()
-        f_gpu = -_R_g_gpu
-        if _pf_gpu is not None:
-            f_gpu = f_gpu + _pf_gpu
-        f_gpu[_fixed_gpu] = 0.0
+            # ---- Velocity + position update on GPU ----
+            if profile: t0 = time.perf_counter()
+            f_gpu = -_R_g_gpu
+            if _pf_gpu is not None:
+                f_gpu = f_gpu + _pf_gpu
+            f_gpu[_fixed_gpu] = 0.0
 
-        # ---- Contact penalty (Tallinen: E_c = 4Ka²(h−d)²/h, h=a/3) ----
-        if pial_node_idx is not None:
-            if profile: t0_c = time.perf_counter()
-            _u_pial_buf[_pial_x_dofs] = cp.asnumpy(u_gpu[_pial_x_dofs_gpu])
-            f_c = contact_penalty_force(
-                pial_node_idx, nodes, _u_pial_buf, mesh_spacing, K_bulk,
-                x_boundary=contact_x_boundary, right_wall=contact_right_wall)
-            f_gpu[_pial_x_dofs_gpu] += cp.asarray(f_c[_pial_x_dofs])
-            if profile: _tick("contact", t0_c)
+            # ---- Contact penalty (Tallinen: E_c = 4Ka²(h−d)²/h, h=a/3) ----
+            if pial_node_idx is not None:
+                if profile: t0_c = time.perf_counter()
+                _u_pial_buf[_pial_x_dofs] = cp.asnumpy(u_gpu[_pial_x_dofs_gpu])
+                f_c = contact_penalty_force(
+                    pial_node_idx, nodes, _u_pial_buf, mesh_spacing, K_bulk,
+                    x_boundary=contact_x_boundary, right_wall=contact_right_wall)
+                f_gpu[_pial_x_dofs_gpu] += cp.asarray(f_c[_pial_x_dofs])
+                if profile: _tick("contact", t0_c)
 
-        if fire:
-            # FIRE: Euler step, then mix v toward F direction
-            v_gpu += force_coeff * f_gpu
-            v_gpu[_fixed_gpu] = 0.0
-            P = float(cp.dot(f_gpu, v_gpu))
-            if P > 0:
-                v_norm = float(cp.dot(v_gpu, v_gpu)) ** 0.5
-                f_norm = float(cp.dot(f_gpu, f_gpu)) ** 0.5
-                if f_norm > 0:
-                    v_gpu *= (1.0 - fire_alpha)
-                    v_gpu += (fire_alpha * v_norm / f_norm) * f_gpu
-                    v_gpu[_fixed_gpu] = 0.0
-                if fire_n_steps >= fire_N_min:
-                    dt = min(dt * fire_f_inc, fire_dt_max)
+            if fire:
+                # FIRE: Euler step, then mix v toward F direction
+                v_gpu += force_coeff * f_gpu
+                v_gpu[_fixed_gpu] = 0.0
+                P = float(cp.dot(f_gpu, v_gpu))
+                if P > 0:
+                    v_norm = float(cp.dot(v_gpu, v_gpu)) ** 0.5
+                    f_norm = float(cp.dot(f_gpu, f_gpu)) ** 0.5
+                    if f_norm > 0:
+                        v_gpu *= (1.0 - fire_alpha)
+                        v_gpu += (fire_alpha * v_norm / f_norm) * f_gpu
+                        v_gpu[_fixed_gpu] = 0.0
+                    if fire_n_steps >= fire_N_min:
+                        dt = min(dt * fire_f_inc, fire_dt_max)
+                        force_coeff = dt / m
+                        fire_alpha *= fire_f_alpha
+                    fire_n_steps += 1
+                else:
+                    v_gpu[:] = 0.0
+                    dt *= fire_f_dec
                     force_coeff = dt / m
-                    fire_alpha *= fire_f_alpha
-                fire_n_steps += 1
+                    fire_alpha = fire_alpha_0
+                    fire_n_steps = 0
+                    fire_n_resets += 1
             else:
-                v_gpu[:] = 0.0
-                dt *= fire_f_dec
-                force_coeff = dt / m
-                fire_alpha = fire_alpha_0
-                fire_n_steps = 0
-                fire_n_resets += 1
-        else:
-            v_gpu *= damping_coeff
-            v_gpu += force_coeff * f_gpu
-            v_gpu[_fixed_gpu] = 0.0
+                v_gpu *= damping_coeff
+                v_gpu += force_coeff * f_gpu
+                v_gpu[_fixed_gpu] = 0.0
 
-        u_gpu += dt * v_gpu
-        if profile: _tick("velocity_update", t0)
+            u_gpu += dt * v_gpu
+            if profile: _tick("velocity_update", t0)
 
-    tag = f" FIRE n_resets={fire_n_resets}" if fire else ""
-    print(f"    WARNING: DR (GPU) max_iter={max_iter} reached "
-          f"(rel_res={rel_res**0.5:.2e}{tag})")
-    return cp.asnumpy(u_gpu), True
+        tag = f" FIRE n_resets={fire_n_resets}" if fire else ""
+        print(f"    WARNING: DR (GPU) max_iter={max_iter} reached "
+              f"(rel_res={rel_res**0.5:.2e}{tag})")
+        return cp.asnumpy(u_gpu), True
+    finally:
+        _signal.signal(_signal.SIGINT, _old_sigint)
 
 
 def explicit_dr(
@@ -473,114 +500,127 @@ def explicit_dr(
     else:
         _bufs = None
 
-    for iteration in range(max_iter):
-        try:
-            if is_cst:
-                # Hot path: call Numba kernels directly — no Python allocation overhead
-                # _u_mat is a view of u; u is modified in-place so view stays valid
-                if profile: t0 = time.perf_counter()
-                _R_g[:] = 0.0
-                _ok[:] = True
-                if profile: _tick("zero_buffers", t0)
-
-                t0 = time.perf_counter()
-                residual_cst_fast(_elems, _u_mat, _mu, _lam, _dN, _areas, _Fginv,
-                                  _R_all, _dofs, _ok)
-                if profile: _tick("kernel_residual", t0)
-
-                if not _ok.all():
-                    return u, False
-
-                if profile: t0 = time.perf_counter()
-                scatter_cst(_R_all, _dofs, _R_g)
-                if profile: _tick("scatter", t0)
-
-                R = _R_g
-            else:
-                t0 = time.perf_counter()
-                R = assemble_residual(
-                    nodes, elements, u, mu_field, lam_field,
-                    dN_all=dN_all, vols=vols_or_areas, F_g_inv_all=F_g_inv_all,
+    # Install fast-interrupt handler so Ctrl-C is acknowledged within one
+    # iteration. Restored in the matching `finally`.
+    global _dr_interrupted
+    _dr_interrupted = False
+    _old_sigint = _signal.signal(_signal.SIGINT, _dr_sigint_handler)
+    try:
+        for iteration in range(max_iter):
+            if _dr_interrupted:
+                raise KeyboardInterrupt(
+                    f"DR interrupted at iter {iteration} "
+                    f"(rel_res={rel_res**0.5:.2e})"
                 )
-                if profile: _tick("assemble_R", t0)
-        except ValueError:
-            return u, False
+            try:
+                if is_cst:
+                    # Hot path: call Numba kernels directly — no Python allocation overhead
+                    # _u_mat is a view of u; u is modified in-place so view stays valid
+                    if profile: t0 = time.perf_counter()
+                    _R_g[:] = 0.0
+                    _ok[:] = True
+                    if profile: _tick("zero_buffers", t0)
 
-        # Apply BCs: zero force at fixed DOFs
-        if profile: t0 = time.perf_counter()
-        R[fixed_dofs] = 0.0
-        if profile: _tick("bc_apply", t0)
+                    t0 = time.perf_counter()
+                    residual_cst_fast(_elems, _u_mat, _mu, _lam, _dN, _areas, _Fginv,
+                                      _R_all, _dofs, _ok)
+                    if profile: _tick("kernel_residual", t0)
 
-        # Use dot product instead of linalg.norm — avoids sqrt and is ~8x faster
-        if profile: t0 = time.perf_counter()
-        res_sq = np.dot(R, R)
-        if profile: _tick("norm", t0)
+                    if not _ok.all():
+                        return u, False
 
-        if not np.isfinite(res_sq):
-            return u, False
+                    if profile: t0 = time.perf_counter()
+                    scatter_cst(_R_all, _dofs, _R_g)
+                    if profile: _tick("scatter", t0)
 
-        if res_norm_0 is None:
-            res_norm_0 = res_sq if res_sq > 1e-28 else 1.0
+                    R = _R_g
+                else:
+                    t0 = time.perf_counter()
+                    R = assemble_residual(
+                        nodes, elements, u, mu_field, lam_field,
+                        dN_all=dN_all, vols=vols_or_areas, F_g_inv_all=F_g_inv_all,
+                    )
+                    if profile: _tick("assemble_R", t0)
+            except ValueError:
+                return u, False
 
-        rel_res = res_sq / res_norm_0   # compare squared norms — same convergence criterion
-        if rel_res < tol * tol:
-            if iteration > 0:
-                tag = f" FIRE n_resets={fire_n_resets}" if fire else ""
-                print(f"    DR converged in {iteration} iters (rel_res={rel_res**0.5:.2e}{tag})")
-            return u, True
+            # Apply BCs: zero force at fixed DOFs
+            if profile: t0 = time.perf_counter()
+            R[fixed_dofs] = 0.0
+            if profile: _tick("bc_apply", t0)
 
-        # Velocity + position update
-        if profile: t0 = time.perf_counter()
-        np.multiply(-1.0, R, out=f_total)
-        if point_force is not None:
-            f_total += point_force
-        f_total[fixed_dofs] = 0.0
+            # Use dot product instead of linalg.norm — avoids sqrt and is ~8x faster
+            if profile: t0 = time.perf_counter()
+            res_sq = np.dot(R, R)
+            if profile: _tick("norm", t0)
 
-        # Contact penalty (Tallinen: E_c = 4Ka²(h−d)²/h, h=a/3)
-        if pial_node_idx is not None:
-            if profile: t0_c = time.perf_counter()
-            f_total += contact_penalty_force(
-                pial_node_idx, nodes, u, mesh_spacing, K_bulk,
-                x_boundary=contact_x_boundary, right_wall=contact_right_wall)
-            if profile: _tick("contact", t0_c)
+            if not np.isfinite(res_sq):
+                return u, False
 
-        if fire:
-            # FIRE: Euler step, then mix v toward F direction
-            v += force_coeff * f_total
-            v[fixed_dofs] = 0.0
-            P = np.dot(f_total, v)
-            if P > 0:
-                v_norm = np.dot(v, v) ** 0.5
-                f_norm = np.dot(f_total, f_total) ** 0.5
-                if f_norm > 0:
-                    v *= (1.0 - fire_alpha)
-                    v += (fire_alpha * v_norm / f_norm) * f_total
-                    v[fixed_dofs] = 0.0
-                if fire_n_steps >= fire_N_min:
-                    dt = min(dt * fire_f_inc, fire_dt_max)
+            if res_norm_0 is None:
+                res_norm_0 = res_sq if res_sq > 1e-28 else 1.0
+
+            rel_res = res_sq / res_norm_0   # compare squared norms — same convergence criterion
+            if rel_res < tol * tol:
+                if iteration > 0:
+                    tag = f" FIRE n_resets={fire_n_resets}" if fire else ""
+                    print(f"    DR converged in {iteration} iters (rel_res={rel_res**0.5:.2e}{tag})")
+                return u, True
+
+            # Velocity + position update
+            if profile: t0 = time.perf_counter()
+            np.multiply(-1.0, R, out=f_total)
+            if point_force is not None:
+                f_total += point_force
+            f_total[fixed_dofs] = 0.0
+
+            # Contact penalty (Tallinen: E_c = 4Ka²(h−d)²/h, h=a/3)
+            if pial_node_idx is not None:
+                if profile: t0_c = time.perf_counter()
+                f_total += contact_penalty_force(
+                    pial_node_idx, nodes, u, mesh_spacing, K_bulk,
+                    x_boundary=contact_x_boundary, right_wall=contact_right_wall)
+                if profile: _tick("contact", t0_c)
+
+            if fire:
+                # FIRE: Euler step, then mix v toward F direction
+                v += force_coeff * f_total
+                v[fixed_dofs] = 0.0
+                P = np.dot(f_total, v)
+                if P > 0:
+                    v_norm = np.dot(v, v) ** 0.5
+                    f_norm = np.dot(f_total, f_total) ** 0.5
+                    if f_norm > 0:
+                        v *= (1.0 - fire_alpha)
+                        v += (fire_alpha * v_norm / f_norm) * f_total
+                        v[fixed_dofs] = 0.0
+                    if fire_n_steps >= fire_N_min:
+                        dt = min(dt * fire_f_inc, fire_dt_max)
+                        force_coeff = dt / m
+                        fire_alpha *= fire_f_alpha
+                    fire_n_steps += 1
+                else:
+                    v[:] = 0.0
+                    dt *= fire_f_dec
                     force_coeff = dt / m
-                    fire_alpha *= fire_f_alpha
-                fire_n_steps += 1
+                    fire_alpha = fire_alpha_0
+                    fire_n_steps = 0
+                    fire_n_resets += 1
             else:
-                v[:] = 0.0
-                dt *= fire_f_dec
-                force_coeff = dt / m
-                fire_alpha = fire_alpha_0
-                fire_n_steps = 0
-                fire_n_resets += 1
-        else:
-            # Tallinen Eq. 6: v(t+Δt) = (1 − 10Δt)·v(t) + (Δt/m)·f(t)
-            v *= damping_coeff
-            v += force_coeff * f_total
-            v[fixed_dofs] = 0.0
+                # Tallinen Eq. 6: v(t+Δt) = (1 − 10Δt)·v(t) + (Δt/m)·f(t)
+                v *= damping_coeff
+                v += force_coeff * f_total
+                v[fixed_dofs] = 0.0
 
-        u += dt * v
-        if profile: _tick("velocity_update", t0)
-        # _u_mat is a view of u — stays valid after in-place update
+            u += dt * v
+            if profile: _tick("velocity_update", t0)
+            # _u_mat is a view of u — stays valid after in-place update
 
-    tag = f" FIRE n_resets={fire_n_resets}" if fire else ""
-    print(f"    WARNING: DR max_iter={max_iter} reached (rel_res={rel_res**0.5:.2e}{tag})")
-    return u, True
+        tag = f" FIRE n_resets={fire_n_resets}" if fire else ""
+        print(f"    WARNING: DR max_iter={max_iter} reached (rel_res={rel_res**0.5:.2e}{tag})")
+        return u, True
+    finally:
+        _signal.signal(_signal.SIGINT, _old_sigint)
 
 
 def _scale_domain_x(
@@ -953,7 +993,12 @@ class Simulation:
                             print(f"  ERROR: step failed after {max_step_halvings} halvings. Stopping.")
                             return self.snapshots, np.array(self.g_history), self.nodes
         except KeyboardInterrupt:
-            print(f"\n  Interrupted at step {self.step} (g={self.g_current:.4f}) — "
+            # The interrupted step did not complete — roll back the counter
+            # so a subsequent .run() call re-attempts it instead of skipping.
+            interrupted_step = self.step
+            if len(self.snapshots) < self.step:
+                self.step -= 1
+            print(f"\n  Interrupted at step {interrupted_step} (g={self.g_current:.4f}) — "
                   f"{len(self.snapshots)} snapshots in sim.")
 
         return self.snapshots, np.array(self.g_history), self.nodes
