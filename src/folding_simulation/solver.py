@@ -657,6 +657,308 @@ def optimize_domain_width_cst(
     return s_best, nodes_opt, dN_opt, areas_opt, u_opt
 
 
+class Simulation:
+    """
+    Stateful cortical-folding simulation.
+
+    The simulation state (u, g_current, snapshots, g_history, step, plus the
+    mutable nodes after width-optimisation) lives in instance attributes.
+    Calling .run() continues from wherever the instance currently is.
+
+    Typical usage:
+        sim = Simulation(nodes, elements, cortex_mask,
+                         mu_field, lam_field, fixed_dofs, ...)
+        sim.run(g_max=1.8, solver='explicit', fire=True, ...)
+        # Ctrl-C interrupts → state preserved in sim
+        sim.run(g_max=1.8, solver='explicit', fire=True, ...)   # continues
+        # Re-running after natural completion is a no-op
+        sim.save('exp.npz')                # explicit cross-session save
+        sim2 = Simulation.load('exp.npz', elements, cortex_mask,
+                               mu_field, lam_field, fixed_dofs, ...)
+
+    Kernel reset wipes the instance; rebuilding from cells naturally gives
+    a fresh simulation with current parameters.
+    """
+
+    def __init__(
+        self,
+        nodes: np.ndarray,
+        elements: np.ndarray,
+        cortex_mask: np.ndarray,
+        mu_field: np.ndarray,
+        lam_field: np.ndarray,
+        fixed_dofs: np.ndarray,
+        mesh_spacing: float = 1.0,
+        K_bulk: float = 1.0,
+        elem_normals: np.ndarray | None = None,
+        g_field_shape: np.ndarray | None = None,
+        pial_node_idx: np.ndarray | None = None,
+        contact_x_boundary: float = 0.0,
+        contact_right_wall: bool = False,
+        g_perturb: float = 0.0,
+        g_perturb_seed: int = 0,
+    ):
+        self.elements = elements
+        self.cortex_mask = cortex_mask
+        self.mu_field = mu_field
+        self.lam_field = lam_field
+        self.fixed_dofs = fixed_dofs
+        self.mesh_spacing = mesh_spacing
+        self.K_bulk = K_bulk
+        self.pial_node_idx = pial_node_idx
+        self.contact_x_boundary = contact_x_boundary
+        self.contact_right_wall = contact_right_wall
+
+        self.is_cst = (elements.shape[1] == 3)
+        self.dof_per_node = 2 if self.is_cst else 3
+        self.n_dof = nodes.shape[0] * self.dof_per_node
+
+        # Local mutable copy of nodes (may be scaled by width optimisation)
+        self.nodes = nodes.copy()
+
+        # Precompute once — reference mesh geometry never changes
+        print("Precomputing mesh data...")
+        if self.is_cst:
+            self.dN_all, self.vols, self.normals = precompute_mesh_data_cst(
+                self.nodes, self.elements, normals=elem_normals)
+        else:
+            self.dN_all, self.vols, self.normals = precompute_mesh_data(
+                self.nodes, self.elements, normals=elem_normals)
+        print(f"  Done. {len(self.elements)} elements, {self.nodes.shape[0]} nodes.")
+
+        # g-field shape with optional random perturbation (Tallinen: noise in g field)
+        self.g_shape = g_field_shape
+        if g_perturb > 0.0 and self.g_shape is not None:
+            rng = np.random.default_rng(g_perturb_seed)
+            noise = rng.uniform(-g_perturb, g_perturb, size=len(self.g_shape))
+            self.g_shape = self.g_shape * (1.0 + noise)
+            self.g_shape = np.clip(self.g_shape, 0.0, None)
+            print(f"  g_field_shape perturbed ±{g_perturb:.4f} (seed={g_perturb_seed})")
+
+        # State — starts fresh
+        self.u = np.zeros(self.n_dof)
+        self.g_current = 1.0
+        self.snapshots: list[np.ndarray] = []
+        self.g_history: list[float] = []
+        self.step = 0
+
+    def reset(self) -> None:
+        """Wipe simulation state to fresh (keeps mesh/material/perturbed g_shape)."""
+        self.u = np.zeros(self.n_dof)
+        self.g_current = 1.0
+        self.snapshots = []
+        self.g_history = []
+        self.step = 0
+
+    def save(self, path: str) -> None:
+        """Save everything needed to reconstruct this Simulation: state,
+        mesh, material, BCs, contact, scalars, and precomputed normals.
+
+        Load with: `Simulation.load(path)` — no other arguments needed.
+        """
+        np.savez(
+            path,
+            # State
+            u=self.u,
+            g_current=self.g_current,
+            step=self.step,
+            snapshots=np.array(self.snapshots) if self.snapshots else np.zeros((0, self.n_dof)),
+            g_history=np.array(self.g_history),
+            # Mesh & topology
+            nodes=self.nodes,
+            elements=self.elements,
+            cortex_mask=self.cortex_mask,
+            fixed_dofs=self.fixed_dofs,
+            # Material
+            mu_field=self.mu_field,
+            lam_field=self.lam_field,
+            # Scalars
+            mesh_spacing=self.mesh_spacing,
+            K_bulk=self.K_bulk,
+            contact_x_boundary=self.contact_x_boundary,
+            contact_right_wall=self.contact_right_wall,
+            # Optional arrays — empty sentinel for None
+            g_shape=self.g_shape if self.g_shape is not None else np.array([]),
+            pial_node_idx=self.pial_node_idx if self.pial_node_idx is not None else np.array([], dtype=np.int64),
+            # Precomputed normals (so the loaded sim re-derives dN/vols
+            # consistently regardless of how original elem_normals was set)
+            normals=self.normals,
+        )
+        print(f"  Saved Simulation state to {path}")
+
+    @classmethod
+    def load(cls, path: str) -> "Simulation":
+        """Reconstruct a Simulation entirely from a saved file. No other
+        arguments are needed — mesh, material, BCs, and contact data are
+        all stored in the .npz."""
+        data = np.load(path, allow_pickle=False)
+        g_shape_saved = data['g_shape']
+        pial_idx_saved = data['pial_node_idx']
+
+        sim = cls(
+            nodes=data['nodes'],
+            elements=data['elements'],
+            cortex_mask=data['cortex_mask'],
+            mu_field=data['mu_field'],
+            lam_field=data['lam_field'],
+            fixed_dofs=data['fixed_dofs'],
+            mesh_spacing=float(data['mesh_spacing']),
+            K_bulk=float(data['K_bulk']),
+            elem_normals=data['normals'],
+            g_field_shape=g_shape_saved if g_shape_saved.size > 0 else None,
+            pial_node_idx=pial_idx_saved if pial_idx_saved.size > 0 else None,
+            contact_x_boundary=float(data['contact_x_boundary']),
+            contact_right_wall=bool(data['contact_right_wall']),
+            g_perturb=0.0,   # perturbation already baked into g_shape_saved
+        )
+        sim.u = data['u'].copy()
+        sim.g_current = float(data['g_current'])
+        sim.step = int(data['step'])
+        sim.snapshots = [s for s in data['snapshots']]
+        sim.g_history = [float(g) for g in data['g_history']]
+        print(f"  Loaded Simulation state from {path}: g={sim.g_current:.4f}, "
+              f"{len(sim.snapshots)} snapshots, step={sim.step}")
+        return sim
+
+    def run(
+        self,
+        g_max: float = 1.5,
+        n_steps: int = 50,
+        tol: float = 1e-6,
+        max_iter: int = 30,
+        max_step_halvings: int = 4,
+        profile: bool = False,
+        solver: str = 'newton',
+        dr_max_iter: int = 5000,
+        dr_tol: float = 1e-4,
+        device: str = 'cpu',
+        fire: bool = False,
+        fire_dt_factor: float = 10.0,
+        fire_N_min: int = 5,
+        fire_f_inc: float = 1.1,
+        fire_f_dec: float = 0.5,
+        fire_alpha_0: float = 0.1,
+        fire_f_alpha: float = 0.99,
+        point_force_dof: int | None = None,
+        point_force_magnitude: float = 0.0,
+        point_force_steps: int = 5,
+        optimize_width: bool = False,
+        width_s_min: float = 0.5,
+        width_s_max: float = 4.0,
+        width_n_candidates: int = 25,
+    ) -> tuple[list[np.ndarray], np.ndarray, np.ndarray]:
+        """
+        Continue the simulation from self.g_current up to g_max.
+
+        If self.g_current >= g_max already, returns cached snapshots
+        immediately (no computation). On KeyboardInterrupt, state is
+        preserved in self — re-call .run() to continue.
+
+        Returns
+        -------
+        snapshots : list of u arrays (cumulative across .run() calls)
+        g_history : (n_total,) growth factors at each snapshot
+        nodes_out : current reference coordinates
+        """
+        if self.g_current >= g_max - 1e-10:
+            print(f"  Already at g={self.g_current:.4f} — nothing to do "
+                  f"({len(self.snapshots)} snapshots cached)")
+            return self.snapshots, np.array(self.g_history), self.nodes
+
+        delta_g = (g_max - 1.0) / n_steps
+
+        # Point force for sulcus initiation (explicit solver only)
+        if solver == 'explicit' and point_force_dof is not None and point_force_magnitude != 0.0:
+            _pf = np.zeros(self.n_dof)
+            _pf[point_force_dof] = point_force_magnitude
+        else:
+            _pf = None
+
+        try:
+            while self.g_current < g_max - 1e-10:
+                self.step += 1
+                dg = delta_g
+
+                # Point force: active for first `point_force_steps` total load steps
+                point_force = _pf if (solver == 'explicit' and self.step <= point_force_steps) else None
+                if point_force is not None and self.step == 1:
+                    print(f"  Applying point force (DOF={point_force_dof}, "
+                          f"mag={point_force_magnitude:.4g}) for {point_force_steps} steps")
+                if _pf is not None and self.step == point_force_steps + 1:
+                    print(f"  Point force removed at step {self.step}")
+
+                for halving in range(max_step_halvings + 1):
+                    g_target = min(self.g_current + dg, g_max)
+
+                    # Build per-element g_field
+                    if self.g_shape is not None:
+                        g_field = 1.0 + (g_target - 1.0) * self.g_shape
+                    else:
+                        g_field = np.ones(len(self.elements))
+                        g_field[self.cortex_mask] = g_target
+
+                    F_g_inv_all = precompute_growth_inv(g_field, self.normals)
+
+                    print(f"Step {self.step}  g={g_target:.4f}" +
+                          (f"  [halved x{halving}]" if halving > 0 else ""))
+
+                    if solver == 'newton':
+                        u_new, success = newton_raphson(
+                            self.nodes, self.elements, self.u,
+                            g_field, self.mu_field, self.lam_field, self.fixed_dofs,
+                            self.dN_all, self.vols, self.normals, F_g_inv_all,
+                            tol=tol, max_iter=max_iter, profile=profile,
+                        )
+                    elif solver == 'explicit':
+                        u_new, success = explicit_dr(
+                            self.nodes, self.elements, self.u,
+                            self.mu_field, self.lam_field, self.fixed_dofs,
+                            self.dN_all, self.vols, F_g_inv_all,
+                            mesh_spacing=self.mesh_spacing,
+                            K_bulk=self.K_bulk,
+                            tol=dr_tol, max_iter=dr_max_iter,
+                            profile=profile,
+                            point_force=point_force,
+                            pial_node_idx=self.pial_node_idx,
+                            device=device,
+                            contact_x_boundary=self.contact_x_boundary,
+                            contact_right_wall=self.contact_right_wall,
+                            fire=fire,
+                            fire_dt_factor=fire_dt_factor, fire_N_min=fire_N_min,
+                            fire_f_inc=fire_f_inc, fire_f_dec=fire_f_dec,
+                            fire_alpha_0=fire_alpha_0, fire_f_alpha=fire_f_alpha,
+                        )
+                    else:
+                        raise ValueError(f"Unknown solver: {solver!r}. Choose 'newton' or 'explicit'.")
+
+                    if success:
+                        self.u = u_new
+                        self.g_current = g_target
+
+                        # Tallinen per-step width optimisation (CST only)
+                        if optimize_width and self.is_cst:
+                            s_opt, self.nodes, self.dN_all, self.vols, self.u = optimize_domain_width_cst(
+                                self.nodes, self.elements, self.u, self.mu_field, self.lam_field,
+                                self.dN_all, self.vols, F_g_inv_all,
+                                s_min=width_s_min, s_max=width_s_max, n=width_n_candidates,
+                            )
+                            print(f"  Width optimised: s={s_opt:.4f}")
+
+                        self.snapshots.append(self.u.copy())
+                        self.g_history.append(self.g_current)
+                        break
+                    else:
+                        dg *= 0.5
+                        if halving == max_step_halvings:
+                            print(f"  ERROR: step failed after {max_step_halvings} halvings. Stopping.")
+                            return self.snapshots, np.array(self.g_history), self.nodes
+        except KeyboardInterrupt:
+            print(f"\n  Interrupted at step {self.step} (g={self.g_current:.4f}) — "
+                  f"{len(self.snapshots)} snapshots in sim.")
+
+        return self.snapshots, np.array(self.g_history), self.nodes
+
+
 def run(
     nodes: np.ndarray,
     elements: np.ndarray,
@@ -672,26 +974,20 @@ def run(
     profile: bool = False,
     elem_normals: np.ndarray | None = None,
     g_field_shape: np.ndarray | None = None,
-    # ---- explicit solver options ----
     solver: str = 'newton',
     mesh_spacing: float = 1.0,
     K_bulk: float = 1.0,
     dr_max_iter: int = 5000,
     dr_tol: float = 1e-4,
-    # ---- self-contact (explicit solver only, Tallinen lateral projection) ----
     pial_node_idx: np.ndarray | None = None,
     contact_x_boundary: float = 0.0,
     contact_right_wall: bool = False,
-    # ---- sulcus initiation (explicit solver only) ----
     point_force_dof: int | None = None,
     point_force_magnitude: float = 0.0,
     point_force_steps: int = 5,
-    # ---- g-field perturbation ----
     g_perturb: float = 0.0,
     g_perturb_seed: int = 0,
-    # ---- device selection ----
     device: str = 'cpu',
-    # ---- FIRE optimizer ----
     fire: bool = False,
     fire_dt_factor: float = 10.0,
     fire_N_min: int = 5,
@@ -699,174 +995,43 @@ def run(
     fire_f_dec: float = 0.5,
     fire_alpha_0: float = 0.1,
     fire_f_alpha: float = 0.99,
-    # ---- domain width optimisation (Tallinen per-step aspect-ratio sweep) ----
     optimize_width: bool = False,
     width_s_min: float = 0.5,
     width_s_max: float = 4.0,
     width_n_candidates: int = 25,
 ) -> tuple[list[np.ndarray], np.ndarray, np.ndarray]:
     """
-    Incremental growth loading with adaptive step-size reduction.
+    Backward-compatible function wrapper around `Simulation`.
 
-    Supports two solvers:
-    - 'newton'   : implicit Newton-Raphson (default; fast per step, may struggle
-                   at bifurcation)
-    - 'explicit' : explicit dynamic relaxation (Tallinen protocol; robust at
-                   bifurcation, no K matrix, slower per g step)
+    Each call constructs a fresh `Simulation` and runs it once — there is
+    no resume behaviour at this level. For interruptable / resumable
+    simulations, use the `Simulation` class directly:
 
-    Parameters
-    ----------
-    elem_normals  : (n_elems, 3) optional — true pial surface normals per element.
-                    If None, falls back to radial-from-origin (annulus only).
-    g_field_shape : (n_elems,) optional — normalised growth profile in [0, 1].
-                    At each step, g_field = 1 + (g_target - 1) * g_field_shape.
-                    This implements the sigmoid profile from Tallinen Eq. 2.
-                    If None, falls back to binary cortex_mask step profile.
-    solver        : 'newton' or 'explicit'
-    mesh_spacing  : characteristic element size a (e.g. T/nx); used to derive
-                    Δt = 0.05a/√K and nodal mass m = a² (CST) or a³ (tet)
-    K_bulk        : bulk modulus K; used to derive stable time step
-    dr_max_iter   : max iterations per load step for explicit solver
-    dr_tol        : convergence tolerance for explicit solver (relative)
-    pial_node_idx : pial surface node indices (z=0 layer, sorted by x) for
-                    Tallinen self-contact penalty (explicit solver only)
-    K_bulk        : bulk modulus for contact stiffness
-    contact_a     : mesh spacing for contact offset h = a/3
-    point_force_dof       : DOF index for sulcus-initiation point force
-    point_force_magnitude : force magnitude (negative = downward for y-DOF)
-    point_force_steps     : number of load steps to apply the point force
-    g_perturb     : if > 0, multiply g_field_shape by (1 + uniform noise in
-                    [-g_perturb, g_perturb]) to break symmetry (Tallinen protocol)
-    g_perturb_seed: RNG seed for reproducible perturbation
-    optimize_width : if True, sweep domain x-width at each g step (CST only) and
-                     adopt the width minimising total strain energy (Tallinen protocol)
-    width_s_min    : minimum scale factor for width sweep (relative to current width)
-    width_s_max    : maximum scale factor for width sweep (relative to current width)
-    width_n_candidates : number of candidate widths in [s_min, s_max]
-
-    Returns
-    -------
-    snapshots : list of u arrays (one per converged load step)
-    g_history : (n_converged,) growth factors at each snapshot
-    nodes_out : (n_nodes, 2) or (n_nodes, 3) reference coordinates after all
-                width scalings (use with snapshots for deformed positions)
+        sim = Simulation(nodes, elements, cortex_mask,
+                         mu_field, lam_field, fixed_dofs, ...)
+        sim.run(g_max=..., ...)
     """
-    is_cst = (elements.shape[1] == 3)
-    dof_per_node = 2 if is_cst else 3
-    n_dof = nodes.shape[0] * dof_per_node
-    u = np.zeros(n_dof)
-    g_current = 1.0
-    delta_g = (g_max - 1.0) / n_steps
-    nodes = nodes.copy()   # local mutable copy; may be scaled by width optimisation
-
-    # Precompute once — reference mesh geometry never changes
-    print("Precomputing mesh data...")
-    if is_cst:
-        dN_all, vols, normals = precompute_mesh_data_cst(nodes, elements, normals=elem_normals)
-    else:
-        dN_all, vols, normals = precompute_mesh_data(nodes, elements, normals=elem_normals)
-    print(f"  Done. {len(elements)} elements, {nodes.shape[0]} nodes.")
-
-    # g-field shape with optional random perturbation (Tallinen: noise in g field)
-    g_shape = g_field_shape
-    if g_perturb > 0.0 and g_shape is not None:
-        rng = np.random.default_rng(g_perturb_seed)
-        noise = rng.uniform(-g_perturb, g_perturb, size=len(g_shape))
-        g_shape = g_shape * (1.0 + noise)
-        g_shape = np.clip(g_shape, 0.0, None)
-        print(f"  g_field_shape perturbed ±{g_perturb:.4f} (seed={g_perturb_seed})")
-
-    # Point force for sulcus initiation (explicit solver only)
-    if solver == 'explicit' and point_force_dof is not None and point_force_magnitude != 0.0:
-        _pf = np.zeros(n_dof)
-        _pf[point_force_dof] = point_force_magnitude
-    else:
-        _pf = None
-
-    snapshots = []
-    g_history = []
-    step = 0
-
-    try:
-        while g_current < g_max - 1e-10:
-            step += 1
-            dg = delta_g
-
-            # Point force: active for first `point_force_steps` load steps
-            point_force = _pf if (solver == 'explicit' and step <= point_force_steps) else None
-            if point_force is not None and step == 1:
-                print(f"  Applying point force (DOF={point_force_dof}, "
-                      f"mag={point_force_magnitude:.4g}) for {point_force_steps} steps")
-            if _pf is not None and step == point_force_steps + 1:
-                print(f"  Point force removed at step {step}")
-
-            for halving in range(max_step_halvings + 1):
-                g_target = min(g_current + dg, g_max)
-
-                # Build per-element g_field
-                if g_shape is not None:
-                    g_field = 1.0 + (g_target - 1.0) * g_shape
-                else:
-                    g_field = np.ones(len(elements))
-                    g_field[cortex_mask] = g_target
-
-                F_g_inv_all = precompute_growth_inv(g_field, normals)
-
-                print(f"Step {step}  g={g_target:.4f}" +
-                      (f"  [halved x{halving}]" if halving > 0 else ""))
-
-                if solver == 'newton':
-                    u_new, success = newton_raphson(
-                        nodes, elements, u,
-                        g_field, mu_field, lam_field, fixed_dofs,
-                        dN_all, vols, normals, F_g_inv_all,
-                        tol=tol, max_iter=max_iter, profile=profile,
-                    )
-                elif solver == 'explicit':
-                    u_new, success = explicit_dr(
-                        nodes, elements, u,
-                        mu_field, lam_field, fixed_dofs,
-                        dN_all, vols, F_g_inv_all,
-                        mesh_spacing=mesh_spacing,
-                        K_bulk=K_bulk,
-                        tol=dr_tol, max_iter=dr_max_iter,
-                        profile=profile,
-                        point_force=point_force,
-                        pial_node_idx=pial_node_idx,
-                        device=device,
-                        contact_x_boundary=contact_x_boundary,
-                        contact_right_wall=contact_right_wall,
-                        fire=fire,
-                        fire_dt_factor=fire_dt_factor, fire_N_min=fire_N_min,
-                        fire_f_inc=fire_f_inc, fire_f_dec=fire_f_dec,
-                        fire_alpha_0=fire_alpha_0, fire_f_alpha=fire_f_alpha,
-                    )
-                else:
-                    raise ValueError(f"Unknown solver: {solver!r}. Choose 'newton' or 'explicit'.")
-
-                if success:
-                    u = u_new
-                    g_current = g_target
-
-                    # Tallinen per-step width optimisation (CST only)
-                    if optimize_width and is_cst:
-                        s_opt, nodes, dN_all, vols, u = optimize_domain_width_cst(
-                            nodes, elements, u, mu_field, lam_field,
-                            dN_all, vols, F_g_inv_all,
-                            s_min=width_s_min, s_max=width_s_max, n=width_n_candidates,
-                        )
-                        print(f"  Width optimised: s={s_opt:.4f}")
-
-                    snapshots.append(u.copy())
-                    g_history.append(g_current)
-                    break
-                else:
-                    dg *= 0.5
-                    if halving == max_step_halvings:
-                        print(f"  ERROR: step failed after {max_step_halvings} halvings. Stopping.")
-                        return snapshots, np.array(g_history), nodes
-    except KeyboardInterrupt:
-        print(f"\n  Interrupted at step {step} (g={g_current:.4f}) — "
-              f"returning {len(snapshots)} snapshots.")
-
-    return snapshots, np.array(g_history), nodes
+    sim = Simulation(
+        nodes, elements, cortex_mask, mu_field, lam_field, fixed_dofs,
+        mesh_spacing=mesh_spacing, K_bulk=K_bulk,
+        elem_normals=elem_normals, g_field_shape=g_field_shape,
+        pial_node_idx=pial_node_idx,
+        contact_x_boundary=contact_x_boundary,
+        contact_right_wall=contact_right_wall,
+        g_perturb=g_perturb, g_perturb_seed=g_perturb_seed,
+    )
+    return sim.run(
+        g_max=g_max, n_steps=n_steps, tol=tol, max_iter=max_iter,
+        max_step_halvings=max_step_halvings, profile=profile,
+        solver=solver, dr_max_iter=dr_max_iter, dr_tol=dr_tol,
+        device=device,
+        fire=fire, fire_dt_factor=fire_dt_factor, fire_N_min=fire_N_min,
+        fire_f_inc=fire_f_inc, fire_f_dec=fire_f_dec,
+        fire_alpha_0=fire_alpha_0, fire_f_alpha=fire_f_alpha,
+        point_force_dof=point_force_dof,
+        point_force_magnitude=point_force_magnitude,
+        point_force_steps=point_force_steps,
+        optimize_width=optimize_width,
+        width_s_min=width_s_min, width_s_max=width_s_max,
+        width_n_candidates=width_n_candidates,
+    )
