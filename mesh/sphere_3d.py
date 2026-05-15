@@ -57,9 +57,22 @@ def generate(
     gmsh.initialize()
     try:
         gmsh.option.setNumber("General.Terminal", 0)
-        gmsh.option.setNumber("Mesh.CharacteristicLengthMin", mesh_size * 0.5)
-        gmsh.option.setNumber(
-            "Mesh.CharacteristicLengthMax", mesh_size * mesh_size_factor_inner)
+        # Use the Gmsh 4.x option names. `CharacteristicLength*` were aliases
+        # in early 4.x and may be silently dead in later releases — that's why
+        # changing `mesh_size` / `mesh_size_factor_inner` previously had no
+        # effect on the generated mesh.
+        gmsh.option.setNumber("Mesh.MeshSizeMin", mesh_size * 0.5)
+        gmsh.option.setNumber("Mesh.MeshSizeMax", mesh_size * mesh_size_factor_inner)
+        # Disable the competing mesh-size sources so the Threshold size field
+        # below is the sole source of truth. By default Gmsh uses sizes
+        # attached to geometric points (`MeshSizeFromPoints`) and extends the
+        # boundary mesh size inward (`MeshSizeExtendFromBoundary`); with the
+        # OCC sphere kernel, those defaults override any user-supplied size
+        # field, which is why our pial-distance Threshold field was being
+        # ignored.
+        gmsh.option.setNumber("Mesh.MeshSizeFromPoints", 0)
+        gmsh.option.setNumber("Mesh.MeshSizeExtendFromBoundary", 0)
+        gmsh.option.setNumber("Mesh.MeshSizeFromCurvature", 0)
         if seed is not None:
             gmsh.option.setNumber("Mesh.RandomSeed", float(seed))
 
@@ -72,10 +85,15 @@ def generate(
         # Identify outer (pial) faces by geometry — OCC tag ids aren't stable.
         # We use a Distance + Threshold size field anchored on outer surfaces:
         # finer cells within T of the pial, coarser beyond 2T.
+        # Both the outer and inner sphere surfaces are closed and centred on
+        # the origin, so their centres of mass coincide at (0,0,0) and a
+        # COM-based test can't distinguish them. The bounding-box span does:
+        # outer ≈ 2R, inner ≈ R.
         outer_surfs: list[int] = []
         for dim, tag in gmsh.model.getEntities(2):
-            com = gmsh.model.occ.getCenterOfMass(dim, tag)
-            if np.linalg.norm(com) > 0.75 * R:    # outer faces sit near |r|=R
+            xmin, ymin, zmin, xmax, ymax, zmax = gmsh.model.getBoundingBox(dim, tag)
+            span = max(xmax - xmin, ymax - ymin, zmax - zmin)
+            if span > 1.5 * R:    # outer ≈ 2R, inner ≈ R
                 outer_surfs.append(tag)
         if outer_surfs:
             df = gmsh.model.mesh.field.add("Distance")

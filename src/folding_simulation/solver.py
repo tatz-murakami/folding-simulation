@@ -10,8 +10,11 @@ Performance
 
 Adaptive stepping
 -----------------
-If Newton-Raphson fails (element inversion or non-convergence), the load
-increment is halved and retried up to max_step_halvings times.
+The load increment `dg` is adapted across steps via a persistent `dg_scale`
+multiplier with asymmetric hysteresis: on step failure, `dg_scale` is halved
+immediately; on `dg_recovery_K` consecutive easy successes, it doubles back
+up (capped at 1). The global floor `dg_min` triggers `ERROR: step failed`
+when crossed.
 """
 
 import time
@@ -207,6 +210,9 @@ def _explicit_dr_gpu(
     fire=False,
     fire_dt_factor=10.0, fire_N_min=5, fire_f_inc=1.1,
     fire_f_dec=0.5, fire_alpha_0=0.1, fire_f_alpha=0.99,
+    dt_factor=0.05,
+    dr_abs_accept_tol=1e-3,
+    mu_scale=1.0,
 ):
     """Dispatcher: choose the CST or tet GPU body by element-type."""
     try:
@@ -227,6 +233,9 @@ def _explicit_dr_gpu(
             fire=fire,
             fire_dt_factor=fire_dt_factor, fire_N_min=fire_N_min, fire_f_inc=fire_f_inc,
             fire_f_dec=fire_f_dec, fire_alpha_0=fire_alpha_0, fire_f_alpha=fire_f_alpha,
+            dt_factor=dt_factor,
+            dr_abs_accept_tol=dr_abs_accept_tol,
+            mu_scale=mu_scale,
         )
     if elements.shape[1] == 4:
         return _explicit_dr_tet_gpu(
@@ -239,6 +248,9 @@ def _explicit_dr_gpu(
             fire=fire,
             fire_dt_factor=fire_dt_factor, fire_N_min=fire_N_min, fire_f_inc=fire_f_inc,
             fire_f_dec=fire_f_dec, fire_alpha_0=fire_alpha_0, fire_f_alpha=fire_f_alpha,
+            dt_factor=dt_factor,
+            dr_abs_accept_tol=dr_abs_accept_tol,
+            mu_scale=mu_scale,
         )
     raise ValueError(
         f"Unsupported element type: shape[1]={elements.shape[1]} (expected 3 or 4)")
@@ -252,6 +264,9 @@ def _explicit_dr_cst_gpu(
     fire=False,
     fire_dt_factor=10.0, fire_N_min=5, fire_f_inc=1.1,
     fire_f_dec=0.5, fire_alpha_0=0.1, fire_f_alpha=0.99,
+    dt_factor=0.05,
+    dr_abs_accept_tol=1e-3,
+    mu_scale=1.0,
 ):
     """
     GPU implementation of explicit DR for CST elements.
@@ -269,7 +284,7 @@ def _explicit_dr_cst_gpu(
 
     # DR parameters (same as CPU path)
     a             = mesh_spacing
-    dt            = 0.05 * a / np.sqrt(K_bulk)
+    dt            = dt_factor * a / np.sqrt(K_bulk)
     m             = a ** 2
     damping_coeff = 1.0 - 10.0 * dt
     force_coeff   = dt / m
@@ -320,6 +335,12 @@ def _explicit_dr_cst_gpu(
     res_norm_0 = None
     rel_res    = 1.0
 
+    # Best-residual state tracking — return the closest-to-equilibrium state
+    # on max_iter, not whatever iter happened to be last.
+    best_res_sq = float('inf')
+    best_u_gpu  = u_gpu.copy()
+    best_iter   = 0
+
     # Install fast-interrupt handler so Ctrl-C is acknowledged within one
     # iteration (~2-3 ms) instead of the default 5-10s+ when CuPy kernels
     # are queued. Restored in the matching `finally`.
@@ -369,6 +390,12 @@ def _explicit_dr_cst_gpu(
                 res_norm_0 = res_sq if res_sq > 1e-28 else 1.0
 
             rel_res = res_sq / res_norm_0
+
+            if res_sq < best_res_sq:
+                best_res_sq = res_sq
+                cp.copyto(best_u_gpu, u_gpu)
+                best_iter   = iteration
+
             if rel_res < tol * tol:
                 if iteration > 0:
                     tag = f" FIRE n_resets={fire_n_resets}" if fire else ""
@@ -426,9 +453,18 @@ def _explicit_dr_cst_gpu(
             if profile: _tick("velocity_update", t0)
 
         tag = f" FIRE n_resets={fire_n_resets}" if fire else ""
+        # Report and return the best-residual state seen, not the final iter.
+        # For 2D CST, typical force per DOF ~ μ·a; total RMS scale ~ √n_dof · μ·a.
+        abs_res        = best_res_sq ** 0.5
+        best_rel_res   = (best_res_sq / res_norm_0) if res_norm_0 else float('inf')
+        elastic_scale  = (n_dof ** 0.5) * mu_scale * mesh_spacing
+        abs_res_norm   = abs_res / elastic_scale if elastic_scale > 0 else float('inf')
+        accepted       = abs_res_norm < dr_abs_accept_tol
+        status         = "accepted" if accepted else "rejected (>= abs_accept_tol)"
         print(f"    WARNING: DR (GPU) max_iter={max_iter} reached "
-              f"(rel_res={rel_res**0.5:.2e}{tag})")
-        return cp.asnumpy(u_gpu), True
+              f"(rel_res={best_rel_res**0.5:.2e} abs_res_norm={abs_res_norm:.2e} "
+              f"best_iter={best_iter}{tag}) [{status}]")
+        return cp.asnumpy(best_u_gpu), accepted
     finally:
         _signal.signal(_signal.SIGINT, _old_sigint)
 
@@ -442,6 +478,9 @@ def _explicit_dr_tet_gpu(
     fire=False,
     fire_dt_factor=10.0, fire_N_min=5, fire_f_inc=1.1,
     fire_f_dec=0.5, fire_alpha_0=0.1, fire_f_alpha=0.99,
+    dt_factor=0.05,
+    dr_abs_accept_tol=1e-3,
+    mu_scale=1.0,
 ):
     """
     GPU implementation of explicit DR for linear tetrahedra (3D).
@@ -465,7 +504,7 @@ def _explicit_dr_tet_gpu(
 
     # DR parameters
     a             = mesh_spacing
-    dt            = 0.05 * a / np.sqrt(K_bulk)
+    dt            = dt_factor * a / np.sqrt(K_bulk)
     m             = a ** 3
     damping_coeff = 1.0 - 10.0 * dt
     force_coeff   = dt / m
@@ -564,6 +603,14 @@ def _explicit_dr_tet_gpu(
     res_norm_0 = None
     rel_res    = 1.0
 
+    # Best-residual state tracking — return the closest-to-equilibrium state
+    # on max_iter, not whatever iter happened to be last. Trajectory isn't
+    # monotonic (FIRE n_resets cause bumps), so the last iter is often not
+    # the best.
+    best_res_sq = float('inf')
+    best_u_gpu  = u_gpu.copy()
+    best_iter   = 0
+
     global _dr_interrupted
     _dr_interrupted = False
     _old_sigint = _signal.signal(_signal.SIGINT, _dr_sigint_handler)
@@ -611,6 +658,12 @@ def _explicit_dr_tet_gpu(
                 res_norm_0 = res_sq if res_sq > 1e-28 else 1.0
 
             rel_res = res_sq / res_norm_0
+
+            if res_sq < best_res_sq:
+                best_res_sq = res_sq
+                cp.copyto(best_u_gpu, u_gpu)
+                best_iter   = iteration
+
             if rel_res < tol * tol:
                 if iteration > 0:
                     tag = f" FIRE n_resets={fire_n_resets}" if fire else ""
@@ -692,9 +745,18 @@ def _explicit_dr_tet_gpu(
             if profile: _tick("velocity_update", t0)
 
         tag = f" FIRE n_resets={fire_n_resets}" if fire else ""
+        # Report and return the best-residual state seen, not the final iter.
+        # For 3D tet, typical force per DOF ~ μ·a²; total RMS scale ~ √n_dof · μ·a².
+        abs_res        = best_res_sq ** 0.5
+        best_rel_res   = (best_res_sq / res_norm_0) if res_norm_0 else float('inf')
+        elastic_scale  = (n_dof ** 0.5) * mu_scale * mesh_spacing ** 2
+        abs_res_norm   = abs_res / elastic_scale if elastic_scale > 0 else float('inf')
+        accepted       = abs_res_norm < dr_abs_accept_tol
+        status         = "accepted" if accepted else "rejected (>= abs_accept_tol)"
         print(f"    WARNING: DR (GPU tet) max_iter={max_iter} reached "
-              f"(rel_res={rel_res**0.5:.2e}{tag})")
-        return cp.asnumpy(u_gpu), True
+              f"(rel_res={best_rel_res**0.5:.2e} abs_res_norm={abs_res_norm:.2e} "
+              f"best_iter={best_iter}{tag}) [{status}]")
+        return cp.asnumpy(best_u_gpu), accepted
     finally:
         _signal.signal(_signal.SIGINT, _old_sigint)
 
@@ -730,6 +792,9 @@ def explicit_dr(
     fire_f_dec: float = 0.5,
     fire_alpha_0: float = 0.1,
     fire_f_alpha: float = 0.99,
+    dt_factor: float = 0.05,
+    dr_abs_accept_tol: float = 1e-3,
+    mu_scale: float = 1.0,
 ) -> tuple[np.ndarray, bool]:
     """
     Explicit dynamic relaxation solver — Tallinen Eqs. 6–7.
@@ -779,12 +844,15 @@ def explicit_dr(
             fire=fire,
             fire_dt_factor=fire_dt_factor, fire_N_min=fire_N_min, fire_f_inc=fire_f_inc,
             fire_f_dec=fire_f_dec, fire_alpha_0=fire_alpha_0, fire_f_alpha=fire_f_alpha,
+            dt_factor=dt_factor,
+            dr_abs_accept_tol=dr_abs_accept_tol,
+            mu_scale=mu_scale,
         )
     dof_per_node = 2 if is_cst else 3
 
     # Physics-derived DR parameters (Tallinen Eqs. 6–7)
     a   = mesh_spacing
-    dt  = 0.05 * a / np.sqrt(K_bulk)
+    dt  = dt_factor * a / np.sqrt(K_bulk)
     m   = a**2 if is_cst else a**3
     damping_coeff = 1.0 - 10.0 * dt
     force_coeff   = dt / m
@@ -794,6 +862,12 @@ def explicit_dr(
     f_total = np.empty_like(u)
     res_norm_0 = None
     rel_res = 1.0
+
+    # Best-residual state tracking — return the closest-to-equilibrium state
+    # on max_iter, not whatever iter happened to be last.
+    best_res_sq = float('inf')
+    best_u      = u.copy()
+    best_iter   = 0
 
     # FIRE state (Bitzek et al. 2006)
     if fire:
@@ -887,6 +961,12 @@ def explicit_dr(
                 res_norm_0 = res_sq if res_sq > 1e-28 else 1.0
 
             rel_res = res_sq / res_norm_0   # compare squared norms — same convergence criterion
+
+            if res_sq < best_res_sq:
+                best_res_sq = res_sq
+                np.copyto(best_u, u)
+                best_iter   = iteration
+
             if rel_res < tol * tol:
                 if iteration > 0:
                     tag = f" FIRE n_resets={fire_n_resets}" if fire else ""
@@ -949,8 +1029,20 @@ def explicit_dr(
             # _u_mat is a view of u — stays valid after in-place update
 
         tag = f" FIRE n_resets={fire_n_resets}" if fire else ""
-        print(f"    WARNING: DR max_iter={max_iter} reached (rel_res={rel_res**0.5:.2e}{tag})")
-        return u, True
+        # Report and return the best-residual state seen, not the final iter.
+        # Typical force per DOF ~ μ·a^(d-1); total RMS scale ~ √n_dof · μ·a^(d-1).
+        abs_res        = best_res_sq ** 0.5
+        best_rel_res   = (best_res_sq / res_norm_0) if res_norm_0 else float('inf')
+        a_power        = 1 if is_cst else 2
+        n_dof          = u.size
+        elastic_scale  = (n_dof ** 0.5) * mu_scale * mesh_spacing ** a_power
+        abs_res_norm   = abs_res / elastic_scale if elastic_scale > 0 else float('inf')
+        accepted       = abs_res_norm < dr_abs_accept_tol
+        status         = "accepted" if accepted else "rejected (>= abs_accept_tol)"
+        print(f"    WARNING: DR max_iter={max_iter} reached "
+              f"(rel_res={best_rel_res**0.5:.2e} abs_res_norm={abs_res_norm:.2e} "
+              f"best_iter={best_iter}{tag}) [{status}]")
+        return best_u, accepted
     finally:
         _signal.signal(_signal.SIGINT, _old_sigint)
 
@@ -1152,6 +1244,9 @@ class Simulation:
         self.snapshots: list[np.ndarray] = []
         self.g_history: list[float] = []
         self.step = 0
+        # Adaptive dg controller state (persists across .run() calls)
+        self.dg_scale = 1.0
+        self.recovery_count = 0
 
     def reset(self) -> None:
         """Wipe simulation state to fresh (keeps mesh/material/perturbed g_shape)."""
@@ -1160,6 +1255,8 @@ class Simulation:
         self.snapshots = []
         self.g_history = []
         self.step = 0
+        self.dg_scale = 1.0
+        self.recovery_count = 0
 
     def save(self, path: str) -> None:
         """Save everything needed to reconstruct this Simulation: state,
@@ -1175,6 +1272,9 @@ class Simulation:
             step=self.step,
             snapshots=np.array(self.snapshots) if self.snapshots else np.zeros((0, self.n_dof)),
             g_history=np.array(self.g_history),
+            # Adaptive dg controller state
+            dg_scale=self.dg_scale,
+            recovery_count=self.recovery_count,
             # Mesh & topology
             nodes=self.nodes,
             elements=self.elements,
@@ -1239,6 +1339,9 @@ class Simulation:
         sim.step = int(data['step'])
         sim.snapshots = [s for s in data['snapshots']]
         sim.g_history = [float(g) for g in data['g_history']]
+        # Adaptive dg controller state — older saves without these default to fresh state
+        sim.dg_scale = float(data['dg_scale']) if 'dg_scale' in data.files else 1.0
+        sim.recovery_count = int(data['recovery_count']) if 'recovery_count' in data.files else 0
         print(f"  Loaded Simulation state from {path}: g={sim.g_current:.4f}, "
               f"{len(sim.snapshots)} snapshots, step={sim.step}")
         return sim
@@ -1246,10 +1349,11 @@ class Simulation:
     def run(
         self,
         g_max: float = 1.5,
-        n_steps: int = 50,
+        dg: float = 0.005,
+        dg_min: float | None = None,
+        dg_recovery_K: int = 3,
         tol: float = 1e-6,
         max_iter: int = 30,
-        max_step_halvings: int = 4,
         profile: bool = False,
         solver: str = 'newton',
         dr_max_iter: int = 5000,
@@ -1262,6 +1366,8 @@ class Simulation:
         fire_f_dec: float = 0.5,
         fire_alpha_0: float = 0.1,
         fire_f_alpha: float = 0.99,
+        dt_factor: float = 0.05,
+        dr_abs_accept_tol: float = 1e-3,
         point_force_dof: int | None = None,
         point_force_magnitude: float = 0.0,
         point_force_steps: int = 5,
@@ -1288,7 +1394,10 @@ class Simulation:
                   f"({len(self.snapshots)} snapshots cached)")
             return self.snapshots, np.array(self.g_history), self.nodes
 
-        delta_g = (g_max - 1.0) / n_steps
+        # Adaptive dg controller: base increment + global floor + climb-back hysteresis.
+        # dg_min defaults to dg/64 — six halvings of headroom from the base.
+        if dg_min is None:
+            dg_min = dg / 64.0
 
         # Point force for sulcus initiation (explicit solver only)
         if solver == 'explicit' and point_force_dof is not None and point_force_magnitude != 0.0:
@@ -1297,10 +1406,14 @@ class Simulation:
         else:
             _pf = None
 
+        def _fmt_scale(s: float) -> str:
+            if s >= 1.0:
+                return ""
+            return f"  [scale=1/{int(round(1.0 / s))}]"
+
         try:
             while self.g_current < g_max - 1e-10:
                 self.step += 1
-                dg = delta_g
 
                 # Point force: active for first `point_force_steps` total load steps
                 point_force = _pf if (solver == 'explicit' and self.step <= point_force_steps) else None
@@ -1310,8 +1423,17 @@ class Simulation:
                 if _pf is not None and self.step == point_force_steps + 1:
                     print(f"  Point force removed at step {self.step}")
 
-                for halving in range(max_step_halvings + 1):
-                    g_target = min(self.g_current + dg, g_max)
+                # Start each step at the persistent dg_scale; in-step halvings shrink dg_current.
+                dg_current = dg * self.dg_scale
+                halvings_done = 0
+
+                while True:
+                    if dg_current < dg_min:
+                        print(f"  ERROR: step failed — dg_current={dg_current:.4e} fell below "
+                              f"dg_min={dg_min:.4e}. Stopping.")
+                        return self.snapshots, np.array(self.g_history), self.nodes
+
+                    g_target = min(self.g_current + dg_current, g_max)
 
                     # Build per-element g_field
                     if self.g_shape is not None:
@@ -1323,8 +1445,8 @@ class Simulation:
                     F_g_inv_all = precompute_growth_inv(
                         g_field, self.normals, plane_strain=self.plane_strain_growth)
 
-                    print(f"Step {self.step}  g={g_target:.4f}" +
-                          (f"  [halved x{halving}]" if halving > 0 else ""))
+                    effective_scale = dg_current / dg
+                    print(f"Step {self.step}  g={g_target:.4f}{_fmt_scale(effective_scale)}")
 
                     if solver == 'newton':
                         u_new, success = newton_raphson(
@@ -1355,11 +1477,27 @@ class Simulation:
                             fire_dt_factor=fire_dt_factor, fire_N_min=fire_N_min,
                             fire_f_inc=fire_f_inc, fire_f_dec=fire_f_dec,
                             fire_alpha_0=fire_alpha_0, fire_f_alpha=fire_f_alpha,
+                            dt_factor=dt_factor,
+                            dr_abs_accept_tol=dr_abs_accept_tol,
+                            mu_scale=float(self.mu_field.mean()),
                         )
                     else:
                         raise ValueError(f"Unknown solver: {solver!r}. Choose 'newton' or 'explicit'.")
 
                     if success:
+                        # Adaptive dg controller update
+                        if halvings_done == 0:
+                            # Easy step at current scale — climb back after K consecutive
+                            self.recovery_count += 1
+                            if self.recovery_count >= dg_recovery_K and self.dg_scale < 1.0:
+                                self.dg_scale = min(1.0, 2.0 * self.dg_scale)
+                                self.recovery_count = 0
+                                print(f"  dg_scale promoted to {self.dg_scale}")
+                        else:
+                            # Needed halvings — ratchet scale to whatever worked
+                            self.dg_scale = dg_current / dg
+                            self.recovery_count = 0
+
                         self.u = u_new
                         self.g_current = g_target
 
@@ -1376,10 +1514,8 @@ class Simulation:
                         self.g_history.append(self.g_current)
                         break
                     else:
-                        dg *= 0.5
-                        if halving == max_step_halvings:
-                            print(f"  ERROR: step failed after {max_step_halvings} halvings. Stopping.")
-                            return self.snapshots, np.array(self.g_history), self.nodes
+                        dg_current *= 0.5
+                        halvings_done += 1
         except KeyboardInterrupt:
             # The interrupted step did not complete — roll back the counter
             # so a subsequent .run() call re-attempts it instead of skipping.
@@ -1400,10 +1536,11 @@ def run(
     lam_field: np.ndarray,
     fixed_dofs: np.ndarray,
     g_max: float = 1.5,
-    n_steps: int = 50,
+    dg: float = 0.005,
+    dg_min: float | None = None,
+    dg_recovery_K: int = 3,
     tol: float = 1e-6,
     max_iter: int = 30,
-    max_step_halvings: int = 4,
     profile: bool = False,
     elem_normals: np.ndarray | None = None,
     g_field_shape: np.ndarray | None = None,
@@ -1433,13 +1570,15 @@ def run(
     fire_f_dec: float = 0.5,
     fire_alpha_0: float = 0.1,
     fire_f_alpha: float = 0.99,
+    dt_factor: float = 0.05,
+    dr_abs_accept_tol: float = 1e-3,
     optimize_width: bool = False,
     width_s_min: float = 0.5,
     width_s_max: float = 4.0,
     width_n_candidates: int = 25,
 ) -> tuple[list[np.ndarray], np.ndarray, np.ndarray]:
     """
-    Backward-compatible function wrapper around `Simulation`.
+    Function wrapper around `Simulation` — convenience for one-shot runs.
 
     Each call constructs a fresh `Simulation` and runs it once — there is
     no resume behaviour at this level. For interruptable / resumable
@@ -1464,13 +1603,15 @@ def run(
         plane_strain_growth=plane_strain_growth,
     )
     return sim.run(
-        g_max=g_max, n_steps=n_steps, tol=tol, max_iter=max_iter,
-        max_step_halvings=max_step_halvings, profile=profile,
+        g_max=g_max, dg=dg, dg_min=dg_min, dg_recovery_K=dg_recovery_K,
+        tol=tol, max_iter=max_iter, profile=profile,
         solver=solver, dr_max_iter=dr_max_iter, dr_tol=dr_tol,
         device=device,
         fire=fire, fire_dt_factor=fire_dt_factor, fire_N_min=fire_N_min,
         fire_f_inc=fire_f_inc, fire_f_dec=fire_f_dec,
         fire_alpha_0=fire_alpha_0, fire_f_alpha=fire_f_alpha,
+        dt_factor=dt_factor,
+        dr_abs_accept_tol=dr_abs_accept_tol,
         point_force_dof=point_force_dof,
         point_force_magnitude=point_force_magnitude,
         point_force_steps=point_force_steps,
