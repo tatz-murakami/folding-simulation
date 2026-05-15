@@ -18,9 +18,20 @@ Each function returns:
 
 The notebook builds the deformed surface with
     verts_def = nodes[verts_idx] + u.reshape(-1, 3)[verts_idx]
+
+Material-line tracking (radial fibers):
+    sample_radial_seeds(directions, r_min, r_max, n_samples) -> (D, K, 3)
+    locate_in_tets(points, nodes_ref, tets)                  -> (tet_idx, bary)
+    deform_points(tet_idx, bary, tets, nodes)                -> (P, 3)
+
+Together these visualise how a radial line in the reference shell
+(X(s) = ŝ·r) curves under FEM deformation x = φ(X). Locate once against
+the reference mesh; interpolate each snapshot with the cached
+barycentric weights.
 """
 
 import numpy as np
+from scipy.spatial import cKDTree
 
 
 def _boundary_faces_with_winding(tets: np.ndarray) -> np.ndarray:
@@ -122,3 +133,152 @@ def inner_clamp_triangles(
     b = 0.05 * R if band is None else band
     return _submesh_surface_triangles(
         nodes, tets, ~cortex_mask, 0.0, R / 2.0 + b)
+
+
+def sample_radial_seeds(
+    directions: np.ndarray,
+    r_min: float,
+    r_max: float,
+    n_samples: int,
+) -> np.ndarray:
+    """Reference-frame coordinates of radial sample points.
+
+    Parameters
+    ----------
+    directions : (D, 3) unit vectors. Each row is one ray from origin.
+    r_min      : starting radius (just above the inner clamp R/2).
+    r_max      : ending radius (just below the pial surface R).
+    n_samples  : number of points sampled along each ray.
+
+    Returns
+    -------
+    seeds : (D, n_samples, 3) reference coordinates X = ŝ · r.
+    """
+    r = np.linspace(r_min, r_max, n_samples)
+    return directions[:, None, :] * r[None, :, None]
+
+
+def _barycentric(
+    points: np.ndarray, verts: np.ndarray,
+) -> np.ndarray:
+    """Vectorised barycentric coordinates.
+
+    points : (..., 3) query points.
+    verts  : (..., 4, 3) tet vertices, one tet per query (matching leading
+             dims of `points`).
+
+    Solves [v1−v0, v2−v0, v3−v0] · (λ1,λ2,λ3)ᵀ = p − v0, then sets
+    λ0 = 1 − λ1 − λ2 − λ3.
+    """
+    v0 = verts[..., 0, :]
+    basis = np.stack([
+        verts[..., 1, :] - v0,
+        verts[..., 2, :] - v0,
+        verts[..., 3, :] - v0,
+    ], axis=-1)
+    rhs = (points - v0)[..., None]
+    lams123 = np.linalg.solve(basis, rhs)[..., 0]
+    lam0 = 1.0 - lams123.sum(axis=-1, keepdims=True)
+    return np.concatenate([lam0, lams123], axis=-1)
+
+
+def locate_in_tets(
+    points: np.ndarray,
+    nodes_ref: np.ndarray,
+    tets: np.ndarray,
+    k: int = 16,
+    eps: float = 1e-9,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Find the containing tet and barycentric coordinates for each point.
+
+    Builds a KD-tree on tet centroids, queries the k nearest tets per
+    point, computes barycentric coordinates against each, and keeps the
+    first one whose four coordinates all satisfy λ ≥ −eps. If no
+    candidate matches at the current k, k is doubled and the search is
+    retried for the unresolved points. Points that never fit any tet
+    (typically because they lie just outside the mesh boundary) get
+    clamped barycentric coordinates against their nearest tet — this
+    keeps the output well-defined rather than silently dropping samples.
+
+    Parameters
+    ----------
+    points    : (P, 3) reference-frame query coordinates.
+    nodes_ref : (N, 3) reference-frame nodal coordinates.
+    tets      : (M, 4) connectivity.
+    k         : initial number of nearest centroids to test per point.
+    eps       : tolerance on the λ ≥ 0 inclusion test.
+
+    Returns
+    -------
+    tet_idx : (P,) int — index of the containing tet per point.
+    bary    : (P, 4)   — barycentric coordinates in the row order of
+                        `tets[tet_idx]`.
+    """
+    centroids = nodes_ref[tets].mean(axis=1)
+    tree = cKDTree(centroids)
+
+    P = len(points)
+    M = len(tets)
+    tet_idx = np.full(P, -1, dtype=np.int64)
+    bary = np.zeros((P, 4))
+
+    remaining = np.arange(P)
+    current_k = min(k, M)
+
+    while len(remaining) > 0:
+        _, knn = tree.query(points[remaining], k=current_k)
+        if knn.ndim == 1:
+            knn = knn[:, None]
+
+        verts = nodes_ref[tets[knn]]            # (R, k, 4, 3)
+        pts = np.broadcast_to(
+            points[remaining][:, None, :], verts.shape[:-2] + (3,))
+        lam = _barycentric(pts, verts)          # (R, k, 4)
+
+        valid = (lam >= -eps).all(axis=-1)
+        any_valid = valid.any(axis=-1)
+        first = valid.argmax(axis=-1)
+
+        found = remaining[any_valid]
+        chosen = first[any_valid]
+        tet_idx[found] = knn[any_valid, chosen]
+        bary[found] = lam[any_valid, chosen]
+
+        remaining = remaining[~any_valid]
+        if len(remaining) == 0 or current_k == M:
+            break
+        current_k = min(M, current_k * 2)
+
+    if len(remaining) > 0:
+        nn = tree.query(points[remaining], k=1)[1]
+        verts = nodes_ref[tets[nn]]
+        lam = _barycentric(points[remaining], verts)
+        lam = np.clip(lam, 0.0, None)
+        lam = lam / lam.sum(axis=-1, keepdims=True)
+        tet_idx[remaining] = nn
+        bary[remaining] = lam
+
+    return tet_idx, bary
+
+
+def deform_points(
+    tet_idx: np.ndarray,
+    bary: np.ndarray,
+    tets: np.ndarray,
+    nodes: np.ndarray,
+) -> np.ndarray:
+    """Interpolate cached material points onto a deformed configuration.
+
+    Parameters
+    ----------
+    tet_idx : (P,)    containing-tet index, from `locate_in_tets`.
+    bary    : (P, 4)  barycentric coordinates, from `locate_in_tets`.
+    tets    : (M, 4)  connectivity (same as used in `locate_in_tets`).
+    nodes   : (N, 3)  any nodal configuration (reference or deformed).
+
+    Returns
+    -------
+    x : (P, 3) interpolated positions.
+    """
+    verts = nodes[tets[tet_idx]]
+    return (bary[:, :, None] * verts).sum(axis=1)
