@@ -54,9 +54,9 @@ build on: custom FEM in NumPy/Numba with parallel assembly, explicit
 dynamic relaxation as the primary solver (Newton-Raphson kept as
 alternative), Tallinen-style self-contact penalty, GPU acceleration via
 CuPy (~16× speedup), the FIRE optimiser, and 2D gyrification-index
-computation. Implementation in `scripts/run_phase1.py`,
-`notebooks/phase1_exploration.ipynb`, and `src/folding_simulation/`
-(reused across all phases). One optional open item — verifying fold
+computation. Implementation in `scripts/run_phase1.py` and
+`src/folding_simulation/` (reused across all phases). One optional open
+item — verifying fold
 wavelength against the λ ≈ 2πt (μ_cortex / 3μ_core)^(1/3) prediction —
 is paper-applicable only in the μ_cortex ≫ μ_core limit, not the
 equal-moduli regime we run.
@@ -76,8 +76,10 @@ literal Tallinen / `'smooth'`) and two spatial-query algorithms
 (`'hash'` default / `'brute'` fallback). 3D gyrification-index
 computation (`compute_gi_3d` / `gi_per_snapshot`) lives in
 `postprocess_3d.py`. End-to-end pipeline in
-`notebooks/phase2_exploration.ipynb` with 4-D napari surface rendering
-for snapshot scrubbing.
+`notebooks/simple_sphere.ipynb` (simulation) plus
+`notebooks/visualization.ipynb` (4-D napari surface rendering, radial-
+fiber tracking, cross-section overlay, GM segment-length plot) for
+snapshot scrubbing.
 
 **Open:** Run the simulation through g² = 5 and verify GI ≈ 2.8
 matches Tallinen's Fig. 3. The 3D GI computation is in place; what

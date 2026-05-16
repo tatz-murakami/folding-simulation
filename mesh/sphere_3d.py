@@ -187,13 +187,22 @@ def sigmoid_growth_shape(
     tets: np.ndarray,
     R: float,
     T: float,
+    sharpness: float = 10.0,
+    binary: bool = False,
 ) -> np.ndarray:
     """
     Tallinen-style sigmoid growth profile (Eq. 2) for a spherical shell.
 
     Returns the *shape* of the field, normalised to [0, 1]:
-        g_shape(elem) = 1 / (1 + exp(10 * (y/T - 1)))
+        g_shape(elem) = 1 / (1 + exp(sharpness * (y/T - 1)))
     where y = R - |centroid| is the reference depth from the pial surface.
+
+    `sharpness` defaults to 10.0 (Tallinen Eq. 2). Larger values make the
+    GM→WM transition sharper (e.g. 100 approximates a step).
+
+    When `binary=True`, the smooth sigmoid is replaced by a hard step
+    at y = T: `g_shape = 1.0` for y < T, `0.0` otherwise. `sharpness`
+    is ignored in that case.
 
     The Simulation class assembles the full per-step growth field as
         g_field = 1 + (g_target - 1) * g_shape
@@ -202,7 +211,9 @@ def sigmoid_growth_shape(
     """
     centroids = nodes[tets].mean(axis=1)
     y = R - np.linalg.norm(centroids, axis=1)
-    return 1.0 / (1.0 + np.exp(10.0 * (y / T - 1.0)))
+    if binary:
+        return (y < T).astype(np.float64)
+    return 1.0 / (1.0 + np.exp(sharpness * (y / T - 1.0)))
 
 
 def sector_modulated_g_shape(
@@ -213,6 +224,8 @@ def sector_modulated_g_shape(
     curve_dirs: np.ndarray,
     half_angle_rad: float,
     factor: float,
+    sharpness: float = 10.0,
+    binary: bool = False,
 ) -> np.ndarray:
     """
     Sigmoid growth profile with a sector modulation along a sphere-surface curve.
@@ -224,7 +237,7 @@ def sector_modulated_g_shape(
 
     Parameters
     ----------
-    nodes, tets, R, T : as in `sigmoid_growth_shape`.
+    nodes, tets, R, T, sharpness, binary : as in `sigmoid_growth_shape`.
     curve_dirs : (N_curve, 3) unit vectors sampling the curve on the sphere
         surface. Each row is a direction in the reference frame.
     half_angle_rad : tube thickness (solid-angle half-angle) in radians.
@@ -237,7 +250,8 @@ def sector_modulated_g_shape(
         `factor` for elements whose centroid direction lies within
         `half_angle_rad` of the curve, and unchanged elsewhere.
     """
-    g_shape = sigmoid_growth_shape(nodes, tets, R, T)
+    g_shape = sigmoid_growth_shape(nodes, tets, R, T,
+                                   sharpness=sharpness, binary=binary)
     if factor == 1.0 or len(curve_dirs) == 0:
         return g_shape
 

@@ -30,6 +30,7 @@ dev = [
 ]
 viz = [
     "napari[all]",
+    "tqdm",
 ]
 
 [build-system]
