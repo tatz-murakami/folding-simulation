@@ -282,3 +282,39 @@ def deform_points(
     """
     verts = nodes[tets[tet_idx]]
     return (bary[:, :, None] * verts).sum(axis=1)
+
+
+def pial_mean_curvature(
+    vertices: np.ndarray,
+    faces: np.ndarray,
+    query_points: np.ndarray | None = None,
+    smoothing_radius: float = 0.05,
+) -> np.ndarray:
+    """Discrete mean curvature on a triangle mesh, smoothed over a ball.
+
+    Wraps `trimesh.curvature.discrete_mean_curvature_measure`, which
+    integrates the mean curvature over a small ball at each query point.
+    Positive values indicate the surface curves *toward* the outward face
+    normal (convex regions — e.g. gyral crests when the pial faces are
+    outward-wound); negative values indicate concave regions (sulcal floors).
+
+    Parameters
+    ----------
+    vertices         : (N, 3) mesh vertex positions.
+    faces            : (M, 3) triangle connectivity, indices into `vertices`.
+    query_points     : (Q, 3) points at which to evaluate curvature, or
+                       None to query at every vertex position.
+    smoothing_radius : radius of the integration ball around each query
+                       point. Larger → smoother; smaller → more local.
+
+    Returns
+    -------
+    curvature : (Q,) array if `query_points` is given, else (N,).
+    """
+    import trimesh
+    mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False)
+    if query_points is None:
+        query_points = vertices
+    return trimesh.curvature.discrete_mean_curvature_measure(
+        mesh, query_points, radius=smoothing_radius,
+    )
