@@ -135,6 +135,106 @@ def inner_clamp_triangles(
         nodes, tets, ~cortex_mask, 0.0, R / 2.0 + b)
 
 
+def plane_section_triangles(
+    verts: np.ndarray,
+    faces: np.ndarray,
+    plane_point: np.ndarray,
+    plane_normal: np.ndarray,
+) -> np.ndarray:
+    """Intersection of a triangle mesh with a plane.
+
+    Returns the line segments where the plane cuts through triangles.
+
+    Parameters
+    ----------
+    verts        : (V, 3) vertex positions.
+    faces        : (F, 3) triangle connectivity into `verts`.
+    plane_point  : (3,) a point on the cutting plane.
+    plane_normal : (3,) normal to the cutting plane (normalised internally).
+
+    Returns
+    -------
+    segments : (N_seg, 2, 3) array where `segments[i, 0]` and
+        `segments[i, 1]` are the two endpoints (in 3D) of the i-th
+        intersection segment. Empty `(0, 2, 3)` if the plane doesn't
+        cross any triangle.
+    """
+    n = plane_normal / np.linalg.norm(plane_normal)
+    signed = (verts - plane_point) @ n                              # (V,)
+    tri_signed = signed[faces]                                      # (F, 3)
+
+    # Triangles whose vertices span both sides of the plane.
+    crossing = (tri_signed > 0).any(axis=1) & (tri_signed < 0).any(axis=1)
+    if not crossing.any():
+        return np.empty((0, 2, 3), dtype=verts.dtype)
+
+    cross_signs = tri_signed[crossing]                              # (F_c, 3)
+    cross_verts = verts[faces[crossing]]                            # (F_c, 3, 3)
+    F_c         = cross_signs.shape[0]
+
+    # For each edge of each crossing triangle, compute the interpolated
+    # crossing point and a mask of whether that edge crosses (signs differ).
+    intersect = np.zeros((F_c, 3, 3), dtype=verts.dtype)
+    crossed   = np.zeros((F_c, 3), dtype=bool)
+    for ei, (i, j) in enumerate([(0, 1), (1, 2), (2, 0)]):
+        s_i = cross_signs[:, i]
+        s_j = cross_signs[:, j]
+        crossed[:, ei] = (s_i > 0) != (s_j > 0)
+        with np.errstate(divide='ignore', invalid='ignore'):
+            t = s_i / (s_i - s_j)
+        v_i = cross_verts[:, i, :]
+        v_j = cross_verts[:, j, :]
+        intersect[:, ei, :] = v_i + t[:, None] * (v_j - v_i)
+
+    # In general position each crossing triangle has exactly 2 crossed
+    # edges. Degenerate cases (1 or 3 — caused by a vertex exactly on the
+    # plane) are rare; skip them.
+    good = crossed.sum(axis=1) == 2
+    if not good.any():
+        return np.empty((0, 2, 3), dtype=verts.dtype)
+
+    intersect_good = intersect[good]                                # (F_g, 3, 3)
+    crossed_good   = crossed[good]                                  # (F_g, 3)
+    F_g            = crossed_good.shape[0]
+    return intersect_good[crossed_good].reshape(F_g, 2, 3)
+
+
+def cortex_isosurface_triangles(
+    nodes: np.ndarray,
+    tets: np.ndarray,
+    cortex_mask: np.ndarray,
+    r_iso: float,
+    band: float | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Iso-surface at *reference* radius `r_iso` inside the cortex band.
+
+    Builds the boundary between cortex tets above r_iso and those below,
+    giving an interior layer of the cortex at the prescribed reference
+    radius. For r_iso = R it degenerates to the pial surface; for
+    r_iso = R − T it degenerates to the cortex/WM interface.
+
+    The returned vertex coordinates are still reference positions —
+    apply `sim.u` to see the deformed shape, exactly like the other
+    surface helpers.
+
+    Parameters
+    ----------
+    nodes, tets, cortex_mask : same as the other helpers.
+    r_iso : reference radius at which to extract the iso-surface; must
+        lie within (R − T, R).
+    band : ±radial tolerance for filtering boundary faces. Default 5% of
+        r_iso, which works for any reasonable mesh density.
+    """
+    b = 0.05 * r_iso if band is None else band
+    centroids = nodes[tets].mean(axis=1)
+    r_c       = np.linalg.norm(centroids, axis=1)
+    # Cortex tets whose centroids sit outside r_iso. The boundary of this
+    # submesh has two surfaces: the outer pial (r ≈ R) and the inner
+    # iso-surface (r ≈ r_iso). The radial filter below selects the latter.
+    submask = cortex_mask & (r_c > r_iso)
+    return _submesh_surface_triangles(nodes, tets, submask, r_iso - b, r_iso + b)
+
+
 def sample_radial_seeds(
     directions: np.ndarray,
     r_min: float,
