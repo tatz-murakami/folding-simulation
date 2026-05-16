@@ -203,3 +203,52 @@ def sigmoid_growth_shape(
     centroids = nodes[tets].mean(axis=1)
     y = R - np.linalg.norm(centroids, axis=1)
     return 1.0 / (1.0 + np.exp(10.0 * (y / T - 1.0)))
+
+
+def sector_modulated_g_shape(
+    nodes: np.ndarray,
+    tets: np.ndarray,
+    R: float,
+    T: float,
+    curve_dirs: np.ndarray,
+    half_angle_rad: float,
+    factor: float,
+) -> np.ndarray:
+    """
+    Sigmoid growth profile with a sector modulation along a sphere-surface curve.
+
+    Computes the standard Tallinen sigmoid g_shape, then multiplies it by
+    `factor` inside a "tube" of half-angle `half_angle_rad` around a curve
+    on the sphere surface defined by `curve_dirs`. The tube is the set of
+    points within angular distance `half_angle_rad` of any curve sample.
+
+    Parameters
+    ----------
+    nodes, tets, R, T : as in `sigmoid_growth_shape`.
+    curve_dirs : (N_curve, 3) unit vectors sampling the curve on the sphere
+        surface. Each row is a direction in the reference frame.
+    half_angle_rad : tube thickness (solid-angle half-angle) in radians.
+    factor : multiplier applied to g_shape inside the tube. `1.0` disables
+        the modulation (returns the plain sigmoid).
+
+    Returns
+    -------
+    g_shape : (n_elements,) with the sigmoid radial profile multiplied by
+        `factor` for elements whose centroid direction lies within
+        `half_angle_rad` of the curve, and unchanged elsewhere.
+    """
+    g_shape = sigmoid_growth_shape(nodes, tets, R, T)
+    if factor == 1.0 or len(curve_dirs) == 0:
+        return g_shape
+
+    centroids = nodes[tets].mean(axis=1)
+    centroid_dirs = centroids / np.linalg.norm(centroids, axis=1, keepdims=True)
+
+    # Angular distance to closest curve sample = arccos of max dot product.
+    cos_dist  = centroid_dirs @ curve_dirs.T              # (n_elem, N_curve)
+    max_cos   = cos_dist.max(axis=1)                      # (n_elem,)
+    in_region = max_cos > np.cos(half_angle_rad)
+
+    g_shape = g_shape.copy()
+    g_shape[in_region] *= factor
+    return g_shape

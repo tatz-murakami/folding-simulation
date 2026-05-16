@@ -318,3 +318,63 @@ def pial_mean_curvature(
     return trimesh.curvature.discrete_mean_curvature_measure(
         mesh, query_points, radius=smoothing_radius,
     )
+
+
+def compute_gi_3d(
+    pial_vertices: np.ndarray,
+    pial_faces: np.ndarray,
+) -> dict:
+    """Gyrification index for a deformed pial surface.
+
+    GI = (sum of triangle areas of the pial mesh) /
+         (surface area of the convex hull of the pial vertices)
+
+    For an undeformed sphere GI ≈ 1 (modulo mesh-discretisation error).
+    As folds form, pial area grows while the convex-hull area stays
+    roughly constant, so GI > 1. Tallinen's Fig. 3 target: GI ≈ 2.8 at
+    R/T = 20, g² = 5.
+
+    Parameters
+    ----------
+    pial_vertices : (V, 3) deformed pial vertex positions.
+    pial_faces    : (F, 3) triangle connectivity into `pial_vertices`.
+
+    Returns
+    -------
+    dict with keys 'pial_area', 'hull_area', 'gi'.
+    """
+    from scipy.spatial import ConvexHull
+    v   = pial_vertices[pial_faces]                                 # (F, 3, 3)
+    e1  = v[:, 1] - v[:, 0]
+    e2  = v[:, 2] - v[:, 0]
+    pial_area = 0.5 * np.linalg.norm(np.cross(e1, e2), axis=1).sum()
+    hull_area = ConvexHull(pial_vertices).area
+    return {
+        'pial_area': float(pial_area),
+        'hull_area': float(hull_area),
+        'gi':        float(pial_area / hull_area),
+    }
+
+
+def gi_per_snapshot(
+    pial_vertices_per_t: np.ndarray,
+    pial_faces: np.ndarray,
+) -> np.ndarray:
+    """Gyrification index computed independently at every snapshot.
+
+    Parameters
+    ----------
+    pial_vertices_per_t : (T, V, 3) deformed pial vertices, one slab
+        per snapshot.
+    pial_faces : (F, 3) triangle connectivity — assumed constant across
+        snapshots (the reference topology).
+
+    Returns
+    -------
+    gi : (T,) GI values, one per snapshot.
+    """
+    n_t = pial_vertices_per_t.shape[0]
+    out = np.empty(n_t)
+    for t in range(n_t):
+        out[t] = compute_gi_3d(pial_vertices_per_t[t], pial_faces)['gi']
+    return out

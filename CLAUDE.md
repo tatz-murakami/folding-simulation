@@ -39,89 +39,52 @@ where F_g encodes growth and F_e drives elastic stress.
 | Question | Decision | Reason |
 |---|---|---|
 | Language | Python | User preference; speed not a bottleneck yet |
-| FEM backend | NumPy / SciPy / Numba + CuPy (custom) | Full control over EVE feedback loop; same stack as BrainGrowth |
+| FEM backend | NumPy / SciPy / Numba + CuPy (custom) | Full transparency for extending growth laws and debugging; same stack as BrainGrowth |
 | Geometry (phase 1) | 2D rect bilayer (Tallinen layout) | Validate physics first |
 | Geometry (phase 2) | 3D spherical/ellipsoidal shell | Reproduce 3D folding |
-| Geometry (phase 4) | MRI-derived fetal brain | For full reproduction |
 | EVE model | Future extension | Integrated after base reproduction |
-
-### Why not FEniCSx?
-
-FEniCSx is a Python FEM library that handles assembly and solvers automatically.
-It was rejected because:
-- The EVE model requires tight feedback between deformation state and the growth
-  field (Js → σ → F_g) at every load step. This sits outside FEniCSx's
-  solver-centric abstraction and requires fighting the framework.
-- Full transparency is needed to extend and debug the simulator.
-- BrainGrowth (reference implementation) already demonstrates that
-  NumPy/SciPy/Numba is sufficient for this class of problem.
 
 ## Phased Implementation Plan
 
 ### Phase 1 — 2D Bilayer Buckling (validation)
-Goal: observe spontaneous buckling reproducing Tallinen 2014 Fig. 2A/2B.
 
-**Done:**
-- [x] Tallinen 2D physics — equations and geometry as specified below (model spec section)
-- [x] Custom FEM in NumPy + Numba parallel assembly (no FEniCSx)
-- [x] Explicit dynamic relaxation solver (primary); Newton-Raphson kept as alternative
-- [x] Self-contact penalty E_c = 4Ka²(h-d)²/h
-- [x] Domain width optimisation per g step (`optimize_domain_width_cst`)
-- [x] GPU acceleration via CuPy (~16× speedup)
-- [x] FIRE optimiser — 12–50k iters/step vs ~170k for fixed-damping DR
-- [x] GI computation and visualisation
-
-**Open:**
-- [ ] Verify fold wavelength against the λ ≈ 2πt (μ_cortex / 3μ_core)^(1/3) prediction
-      (only valid in the μ_cortex >> μ_core limit — not the equal-moduli case)
+**Complete.** Reproduced Tallinen 2014 Fig. 2A/2B in a 2D plane-strain
+rectangular bilayer. Established the foundations that Phase 2 and 3
+build on: custom FEM in NumPy/Numba with parallel assembly, explicit
+dynamic relaxation as the primary solver (Newton-Raphson kept as
+alternative), Tallinen-style self-contact penalty, GPU acceleration via
+CuPy (~16× speedup), the FIRE optimiser, and 2D gyrification-index
+computation. Implementation in `scripts/run_phase1.py`,
+`notebooks/phase1_exploration.ipynb`, and `src/folding_simulation/`
+(reused across all phases). One optional open item — verifying fold
+wavelength against the λ ≈ 2πt (μ_cortex / 3μ_core)^(1/3) prediction —
+is paper-applicable only in the μ_cortex ≫ μ_core limit, not the
+equal-moduli regime we run.
 
 ### Phase 2 — 3D Spherical/Ellipsoidal Brain
-Goal: reproduce qualitative folding patterns from Tallinen 2014 Fig. 3/4.
 
-**Done:**
-- [x] 3D thick spherical shell mesh, R/2 ≤ |x| ≤ R — small brains, full shell,
-      irregular tetrahedral mesh via Gmsh (`mesh/sphere_3d.py`). Mesh size near
-      pial vs deep WM tunable (`mesh_size`, `mesh_size_factor_inner`).
-- [x] Equal shear modulus μ for cortex and white matter (K = 5μ, ν ≈ 0.4 in 3D)
-      — uniform `mu_field`, `K_3D = 5·MU` in `phase2_exploration.ipynb`.
-- [x] Sigmoid growth profile g(y) with transversely isotropic tangential
-      expansion g² — `sphere_3d.sigmoid_growth_shape()`; `Simulation` rescales
-      per load step. 3D growth tensor `F_g = I + (g−1)(I − n⊗n)` via
-      `plane_strain_growth=False`.
-- [x] True outward surface normals — `elem_normals` per cortex tet (centroid-
-      radial direction; exact for a sphere).
-- [x] Inner-surface clamp at r = R/2 — `fixed_dofs` from mesh generator.
-- [x] Random perturbation in g field to break symmetry — `g_perturb` knob on
-      `Simulation`; for irregular meshes, mesh randomness is sufficient on its
-      own, so the notebook uses `G_PERTURB = 0`.
-- [x] Self-contact — node-face penalty (Tallinen p. 12671), CPU + GPU; opt-in
-      via `pial_node_idx`/`pial_faces` to `Simulation`. Two modes: `'sharp'`
-      (Tallinen literal 4Ka²(h−d/2)², force jumps at d=h) and `'smooth'`
-      (Ka²(h−d)², decays smoothly to zero at d=h). GPU path uses a native
-      CUDA kernel — no per-iter CPU↔GPU round-trip. Two GPU spatial-query
-      algorithms (`contact_algorithm` knob on `Simulation`): `'hash'`
-      (default; uniform spatial grid + `cp.argsort`/`cp.searchsorted`,
-      ~2× faster than brute at default mesh, essential at Tallinen scale)
-      and `'brute'` (all-pairs scan; kept as a fallback / parity oracle).
-- [x] Ramp growth and visualise 3D folding — `phase2_exploration.ipynb` runs
-      the full pipeline end-to-end and renders three napari surface layers
-      (pial, cortex/WM interface, inner clamp) lifted to 4-D so the snapshot
-      slider scrubs the time course.
+**Substantially complete.** Reproduced qualitative folding patterns
+from Tallinen 2014 Fig. 3 on a thick spherical shell (R/2 ≤ |x| ≤ R)
+with an irregular tetrahedral mesh (`mesh/sphere_3d.py`). Built on
+Phase 1's foundations and added the 3D-specific pieces: true outward
+`elem_normals` per cortex tet, inner-surface clamp at r = R/2, sigmoid
+growth profile `g(y)` (`sphere_3d.sigmoid_growth_shape`) with
+transversely-isotropic tangential expansion `g²` via the 3D growth
+tensor `F_g = I + (g−1)(I − n⊗n)` (`plane_strain_growth=False`), and
+GPU-native node-face self-contact with two penalty modes (`'sharp'`
+literal Tallinen / `'smooth'`) and two spatial-query algorithms
+(`'hash'` default / `'brute'` fallback). 3D gyrification-index
+computation (`compute_gi_3d` / `gi_per_snapshot`) lives in
+`postprocess_3d.py`. End-to-end pipeline in
+`notebooks/phase2_exploration.ipynb` with 4-D napari surface rendering
+for snapshot scrubbing.
 
-**Open:**
-- [ ] Compute 3D GI on the deformed pial surface and compare to paper
-      (target GI ≈ 2.8 for R/T = 20, g² = 5). This is the main remaining
-      quantitative-validation step. Phase 1 has `postprocess.py` for 2D GI;
-      nothing equivalent exists for 3D yet.
-- [ ] Large-brain patch geometry — 320 × 320 × 80 regular cubical mesh with
-      periodic BCs along the patch edges; ≥ 8 element layers through cortex.
-      Only needed to reproduce Fig. 4 specifically; the small-brain full
-      shell already covers Fig. 3.
-- [ ] (Optional) Shape index and rescaled mean curvature for richer
-      quantitative validation — see Heuer et al. (2025) eLife 107138.
-- [ ] (Optional) True surface normals for non-spherical geometries
-      (ellipsoid). Current normals are exact only for a sphere; an ellipsoid
-      would need analytic-or-kd-tree normals.
+**Open:** Run the simulation through g² = 5 and verify GI ≈ 2.8
+matches Tallinen's Fig. 3. The 3D GI computation is in place; what
+remains is producing a full-trajectory simulation that reaches g² = 5
+and reading off the value. Previously-listed optional items —
+large-brain patch geometry, shape-index / curvedness metrics, and
+ellipsoidal-shell support — are explicitly out of scope.
 
 ### Phase 3 — EVE Model Integration
 Goal: replace Tallinen's uniform growth law with the biologically grounded EVE
@@ -131,10 +94,7 @@ Strategy: encode the protomap directly via reference mesh-column density
 (each column = one radial glia fiber, each element = one segment). Each
 element adds a fixed absolute volume Δa per step (the per-segment
 equivolume postulate), giving a per-element growth-factor increment
-Δg_elem = Δa / V_ref_elem — smaller elements grow more. The self-limiting
-feedback emerges from mesh geometry: as columns spread apart under
-deformation, fewer segments per unit current length means a lower local
-growth rate per unit current area. No explicit feedback law needed.
+Δg_elem = Δa / V_ref_elem — smaller elements grow more.
 
 - [ ] Add `generate_cst_nonuniform()` mesh variant — caller supplies an `xs` array
 - [ ] Encode the protomap by reference column density in `xs`
@@ -143,11 +103,6 @@ growth rate per unit current area. No explicit feedback law needed.
 - [ ] Test: non-uniform protomap (variable column density) → sulci/gyri at prescribed locations
 - [ ] (Stage 3c) Add radial growth component; today's EVE setup is tangential-only
 - [ ] Decide on simulation domain (bilayer vs. cortex-only) — deferred to after Phase 2
-
-### Phase 4 — (Optional) MRI-derived Geometry
-- [ ] Obtain fetal brain MRI segmentation
-- [ ] Generate conforming mesh from segmentation
-- [ ] Run full simulation
 
 ## File Structure (target)
 
@@ -283,22 +238,6 @@ production rate is fixed by cell biology — it is **invariant to how
 stretched or compressed the segment becomes during gyrification**. In our
 mesh, one segment corresponds to one element.
 
-**Biological basis:**
-- RG fibers span the full thickness of the cortex, from white matter to
-  pial surface.
-- During corticogenesis, neurons are generated in an **inside-out** sequence:
-  deeper layers (VI) form first, superficial layers (II/III) form last.
-- The "growth frontier" is always the **pial surface** — new cortical tissue
-  is added at the outer boundary, layer by layer.
-
-**Self-limiting feedback (emergent):**
-Segments are fixed material points in the reference frame — they do not
-multiply or migrate. As the pial surface stretches tangentially, the same
-segments cover more current length, so the growth contribution per unit
-*current* length decreases. Fast local growth → surface expands → segments
-spread out → growth rate per unit current area drops. The system
-self-limits without any explicit rate-control law.
-
 **Why this matters:**
 The protomap — the initial spatial density of segments along the pial
 surface — encodes the fate map of cortical areas set before folding begins.
@@ -324,9 +263,13 @@ path is unchanged — F_g is assembled from `g_field` element-wise as today.
 
 Limitations of this initial setup:
 - Tangential growth only (matches Tallinen); radial growth is a later refinement.
-- Assumes the elastic response is near-incompressible (K ≫ μ), so that
-  natural and current element volumes track each other. Tallinen's K = 10³μ
-  in 2D satisfies this.
+
+Side note on compressibility: the EVE update itself uses `V_ref` (a
+constant) and works for any bulk modulus K. The near-incompressible
+limit (K ≫ μ — Tallinen's K = 10³μ in 2D satisfies it) only matters for
+*interpretation* — it keeps natural and current element volumes close,
+so the implementation's reference-density encoding lines up with the
+biological "current fiber density" intuition.
 
 ## Known Deviations from Tallinen
 
