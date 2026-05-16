@@ -96,13 +96,9 @@ element adds a fixed absolute volume Δa per step (the per-segment
 equivolume postulate), giving a per-element growth-factor increment
 Δg_elem = Δa / V_ref_elem — smaller elements grow more.
 
-- [ ] Add `generate_cst_nonuniform()` mesh variant — caller supplies an `xs` array
-- [ ] Encode the protomap by reference column density in `xs`
-- [ ] Per-element growth law: fixed Δa per step → Δg_elem = Δa / V_ref_elem
-- [ ] Test: uniform protomap (uniform mesh) → recover Tallinen-like folding
-- [ ] Test: non-uniform protomap (variable column density) → sulci/gyri at prescribed locations
-- [ ] (Stage 3c) Add radial growth component; today's EVE setup is tangential-only
-- [ ] Decide on simulation domain (bilayer vs. cortex-only) — deferred to after Phase 2
+- [ ] Make an arbitrary-shape protomap.
+- [ ] (Optional) Add a radial growth component — today's EVE setup is
+      tangential-only, matching Tallinen.
 
 ## File Structure (target)
 
