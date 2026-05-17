@@ -6,18 +6,31 @@ done directly in the notebook so the rendering details stay visible to
 the user.
 
 Public API:
-    pial_surface_triangles(nodes, tets, cortex_mask, R) -> (verts_idx, faces)
-    cortex_wm_interface_triangles(nodes, tets, cortex_mask, R, T)
-        -> (verts_idx, faces)
-    inner_clamp_triangles(nodes, tets, cortex_mask, R)
-        -> (verts_idx, faces)
+    pial_surface_triangles(nodes, tets, cortex_mask, R)        -> dict
+    inner_clamp_triangles(nodes, tets, cortex_mask, R)         -> dict
+    cortex_wm_interface_triangles(nodes, tets, R, T)           -> dict
+    cortex_isosurface_triangles(nodes, tets, r_iso)            -> dict
+    marching_tets_isosurface(nodes, tets, scalar)              -> dict
 
-Each function returns:
-    verts_idx : (P,) int — global node indices used by the surface
-    faces     : (F, 3) int — triangles, indices into `verts_idx`
+Each function returns a dict with:
+    edges     : (V, 2) int — endpoint node indices per iso-vertex
+    t         : (V,)  float — interp parameter in [0, 1] along the edge;
+                  iso_vertex = (1 - t) * nodes[edges[:, 0]] +
+                                    t  * nodes[edges[:, 1]]
+    verts_ref : (V, 3) float — reference iso-vertex positions
+    faces     : (F, 3) int — triangle connectivity into verts_ref
 
-The notebook builds the deformed surface with
-    verts_def = nodes[verts_idx] + u.reshape(-1, 3)[verts_idx]
+The notebook builds the deformed surface uniformly via:
+    pos_a = nodes[edges[:, 0]] + u.reshape(-1, 3)[edges[:, 0]]
+    pos_b = nodes[edges[:, 1]] + u.reshape(-1, 3)[edges[:, 1]]
+    verts_def = (1 - t)[:, None] * pos_a + t[:, None] * pos_b
+
+For pial / inner-clamp surfaces the vertices are mesh nodes themselves,
+so we wrap them with degenerate edges = (idx, idx) and t = 0 (the lift
+above collapses to nodes[idx] + u[idx]). For cortex/WM and arbitrary
+intermediate iso-surfaces, marching_tets_isosurface generates new
+vertices interpolated along tet edges so the surface sits exactly on
+the requested iso-radius — no spiky face-extraction artefact.
 
 Material-line tracking (radial fibers):
     sample_radial_seeds(directions, r_min, r_max, n_samples) -> (D, K, 3)
@@ -94,32 +107,209 @@ def _submesh_surface_triangles(
     return _orient_outward_and_compact(nodes, raw[(r >= r_min) & (r <= r_max)])
 
 
+def _node_vert_surface_dict(
+    verts_idx: np.ndarray,
+    faces: np.ndarray,
+    nodes: np.ndarray,
+) -> dict:
+    """Wrap a node-vertex surface (pial / inner-clamp style) into the
+    iso-surface dict format. ``edges = (i, i)`` and ``t = 0`` so the
+    standard lift ``(1 − t)·a + t·b`` collapses back to
+    ``nodes[i] + u[i]``."""
+    verts_idx = np.asarray(verts_idx, dtype=np.int64)
+    edges = np.column_stack([verts_idx, verts_idx])
+    t = np.zeros(len(verts_idx), dtype=np.float64)
+    verts_ref = nodes[verts_idx].copy()
+    return {'edges': edges, 't': t, 'verts_ref': verts_ref, 'faces': faces}
+
+
+# Local edges of a single tet (sorted endpoint local indices).
+_TET_EDGE_PAIRS = np.array(
+    [[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]], dtype=np.int64,
+)
+
+# 16-case marching-tets triangle table. Case bits 0..3 encode whether
+# corner i has scalar < 0 (i.e. "inside"). Each entry lists triangles as
+# triples of local edge indices (0..5); see _TET_EDGE_PAIRS for which
+# local-corner pair each edge connects.
+#
+# Cases 0 and 15 (all out / all in) emit no triangles. The four
+# one-corner-in cases and four one-corner-out cases each emit a single
+# triangle from the 3 edges incident to the lone corner. The six
+# two-in cases produce a quadrilateral split into two triangles. The
+# winding is fixed up after the table lookup by reorienting each face
+# so its normal points in the direction of increasing `scalar`.
+_TET_TRI_TABLE = (
+    (),                              # 0000
+    ((0, 1, 2),),                    # 0001  corner 0 in
+    ((0, 3, 4),),                    # 0010  corner 1 in
+    ((1, 3, 4), (1, 4, 2)),          # 0011  corners 0, 1 in
+    ((1, 3, 5),),                    # 0100  corner 2 in
+    ((0, 3, 5), (0, 5, 2)),          # 0101  corners 0, 2 in
+    ((0, 4, 5), (0, 5, 1)),          # 0110  corners 1, 2 in
+    ((2, 4, 5),),                    # 0111  corners 0, 1, 2 in
+    ((2, 4, 5),),                    # 1000  corner 3 in
+    ((0, 4, 5), (0, 5, 1)),          # 1001  corners 0, 3 in
+    ((0, 3, 5), (0, 5, 2)),          # 1010  corners 1, 3 in
+    ((1, 3, 5),),                    # 1011  corners 0, 1, 3 in
+    ((1, 3, 4), (1, 4, 2)),          # 1100  corners 2, 3 in
+    ((0, 3, 4),),                    # 1101  corners 0, 2, 3 in
+    ((0, 1, 2),),                    # 1110  corners 1, 2, 3 in
+    (),                              # 1111
+)
+
+
+def marching_tets_isosurface(
+    nodes: np.ndarray,
+    tets: np.ndarray,
+    scalar: np.ndarray,
+) -> dict:
+    """Marching-tetrahedra iso-surface where ``scalar`` changes sign.
+
+    For each tet whose 4 corners have mixed signs of ``scalar``, linearly
+    interpolate where each sign-changing edge crosses zero. The
+    interpolated points sit exactly on the iso-surface to first order in
+    mesh size and become the vertices of one or two triangles per cut
+    tet (16-case lookup; see ``_TET_TRI_TABLE``). Iso-vertices shared by
+    multiple tets across the same edge are de-duplicated.
+
+    Parameters
+    ----------
+    nodes  : (N, 3) reference vertex positions.
+    tets   : (M, 4) tet connectivity (indices into nodes).
+    scalar : (N,) per-node scalar field; iso-surface is the zero set.
+
+    Returns
+    -------
+    dict with keys ``edges`` (V, 2), ``t`` (V,), ``verts_ref`` (V, 3),
+    ``faces`` (F, 3). See module docstring for the lift formula.
+    Triangle winding is fixed up so the outward normal points in the
+    direction of increasing ``scalar`` — for ``scalar = |x| - r_iso``
+    that's radially outward.
+    """
+    nodes  = np.asarray(nodes,  dtype=np.float64)
+    tets   = np.asarray(tets,   dtype=np.int64)
+    scalar = np.asarray(scalar, dtype=np.float64)
+    N = nodes.shape[0]
+
+    in_mask = scalar[tets] < 0                            # (M, 4)
+    case = (in_mask[:, 0].astype(np.uint8)
+            | (in_mask[:, 1].astype(np.uint8) << 1)
+            | (in_mask[:, 2].astype(np.uint8) << 2)
+            | (in_mask[:, 3].astype(np.uint8) << 3))      # (M,)
+
+    # Collect (tet_idx, e0_local, e1_local, e2_local) per emitted triangle.
+    chunks = []
+    for c in range(1, 15):
+        tris = _TET_TRI_TABLE[c]
+        if not tris:
+            continue
+        tet_mask = case == c
+        if not tet_mask.any():
+            continue
+        tet_indices = np.where(tet_mask)[0]
+        for tri in tris:
+            chunk = np.empty((len(tet_indices), 4), dtype=np.int64)
+            chunk[:, 0] = tet_indices
+            chunk[:, 1] = tri[0]
+            chunk[:, 2] = tri[1]
+            chunk[:, 3] = tri[2]
+            chunks.append(chunk)
+
+    if not chunks:
+        return {
+            'edges': np.empty((0, 2), dtype=np.int64),
+            't': np.empty(0, dtype=np.float64),
+            'verts_ref': np.empty((0, 3), dtype=np.float64),
+            'faces': np.empty((0, 3), dtype=np.int64),
+        }
+
+    face_records = np.concatenate(chunks, axis=0)          # (F, 4)
+    F = face_records.shape[0]
+
+    # Flatten to one entry per triangle-corner.
+    flat_tet  = np.repeat(face_records[:, 0], 3)           # (3F,)
+    flat_eloc = face_records[:, 1:].reshape(-1)            # (3F,)
+
+    # Global endpoint nodes and interpolation parameter for each corner.
+    a = tets[flat_tet, _TET_EDGE_PAIRS[flat_eloc, 0]]      # (3F,)
+    b = tets[flat_tet, _TET_EDGE_PAIRS[flat_eloc, 1]]
+    phi_a = scalar[a]
+    phi_b = scalar[b]
+    t_raw = phi_a / (phi_a - phi_b)
+
+    # Canonicalise so (a, b) is always sorted, flipping t with it.
+    flip = a > b
+    sa = np.where(flip, b, a)
+    sb = np.where(flip, a, b)
+    st = np.where(flip, 1.0 - t_raw, t_raw)
+
+    # De-duplicate unique edges across all triangle corners.
+    keys = sa.astype(np.int64) * N + sb.astype(np.int64)
+    unique_keys, inverse = np.unique(keys, return_inverse=True)
+    V = len(unique_keys)
+    ua = (unique_keys // N).astype(np.int64)
+    ub = (unique_keys %  N).astype(np.int64)
+
+    # All occurrences of the same edge agree on t (depends only on
+    # phi at the two endpoints), so any winning write is correct.
+    ut = np.zeros(V, dtype=np.float64)
+    ut[inverse] = st
+
+    edges = np.stack([ua, ub], axis=1)
+    verts_ref = (1.0 - ut)[:, None] * nodes[ua] + ut[:, None] * nodes[ub]
+    faces = inverse.reshape(F, 3).astype(np.int64)
+
+    # Reorient triangles so normal points in the +scalar direction
+    # (radially outward for scalar = |x| - r_iso).
+    v = verts_ref[faces]
+    normal = np.cross(v[:, 1] - v[:, 0], v[:, 2] - v[:, 0])
+    centroid = v.mean(axis=1)
+    flip_face = (normal * centroid).sum(axis=1) < 0
+    if flip_face.any():
+        faces = faces.copy()
+        faces[flip_face, 1], faces[flip_face, 2] = (
+            faces[flip_face, 2].copy(), faces[flip_face, 1].copy())
+
+    return {
+        'edges': edges,
+        't': ut,
+        'verts_ref': verts_ref,
+        'faces': faces,
+    }
+
+
 def pial_surface_triangles(
     nodes: np.ndarray,
     tets: np.ndarray,
     cortex_mask: np.ndarray,
     R: float,
     pial_band: float | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Outer (pial) skin of the cortex submesh: |centroid| > R − band."""
+) -> dict:
+    """Outer (pial) skin of the cortex submesh: |centroid| > R − band.
+
+    Vertices sit on Gmsh's outer sphere boundary, so we keep the
+    face-extraction route and wrap it in the iso-surface dict format
+    (with degenerate edges = (idx, idx), t = 0)."""
     band = 0.05 * R if pial_band is None else pial_band
-    return _submesh_surface_triangles(
+    verts_idx, faces = _submesh_surface_triangles(
         nodes, tets, cortex_mask, R - band, np.inf)
+    return _node_vert_surface_dict(verts_idx, faces, nodes)
 
 
 def cortex_wm_interface_triangles(
     nodes: np.ndarray,
     tets: np.ndarray,
-    cortex_mask: np.ndarray,
     R: float,
     T: float,
-    band: float | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Inner boundary of the cortex submesh ≈ cortex / white-matter interface
-    at radius R − T."""
-    b = 0.5 * T if band is None else band
-    return _submesh_surface_triangles(
-        nodes, tets, cortex_mask, R - T - b, R - T + b)
+) -> dict:
+    """Cortex / white-matter interface at reference radius R − T.
+
+    Uses marching tetrahedra on ``scalar = |x| − (R − T)`` so the
+    surface sits exactly at the requested radius, free of the spiky
+    face-extraction artefact."""
+    scalar = np.linalg.norm(nodes, axis=1) - (R - T)
+    return marching_tets_isosurface(nodes, tets, scalar)
 
 
 def inner_clamp_triangles(
@@ -128,11 +318,15 @@ def inner_clamp_triangles(
     cortex_mask: np.ndarray,
     R: float,
     band: float | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Inner clamped surface of the WM submesh at r = R / 2."""
+) -> dict:
+    """Inner clamped surface of the WM submesh at r = R / 2.
+
+    Vertices sit on Gmsh's inner sphere boundary; same wrapping as
+    pial_surface_triangles."""
     b = 0.05 * R if band is None else band
-    return _submesh_surface_triangles(
+    verts_idx, faces = _submesh_surface_triangles(
         nodes, tets, ~cortex_mask, 0.0, R / 2.0 + b)
+    return _node_vert_surface_dict(verts_idx, faces, nodes)
 
 
 def plane_section_triangles(
@@ -202,37 +396,18 @@ def plane_section_triangles(
 def cortex_isosurface_triangles(
     nodes: np.ndarray,
     tets: np.ndarray,
-    cortex_mask: np.ndarray,
     r_iso: float,
-    band: float | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Iso-surface at *reference* radius `r_iso` inside the cortex band.
+) -> dict:
+    """Iso-surface at reference radius ``r_iso`` via marching tetrahedra.
 
-    Builds the boundary between cortex tets above r_iso and those below,
-    giving an interior layer of the cortex at the prescribed reference
-    radius. For r_iso = R it degenerates to the pial surface; for
-    r_iso = R − T it degenerates to the cortex/WM interface.
-
-    The returned vertex coordinates are still reference positions —
-    apply `sim.u` to see the deformed shape, exactly like the other
-    surface helpers.
-
-    Parameters
-    ----------
-    nodes, tets, cortex_mask : same as the other helpers.
-    r_iso : reference radius at which to extract the iso-surface; must
-        lie within (R − T, R).
-    band : ±radial tolerance for filtering boundary faces. Default 5% of
-        r_iso, which works for any reasonable mesh density.
+    Iso-vertices sit exactly at ``|x| = r_iso`` (linear interpolation
+    along tet edges), so the surface is smooth regardless of where
+    Gmsh placed interior nodes. For ``r_iso = R − T`` this matches
+    ``cortex_wm_interface_triangles``; for arbitrary
+    ``r_iso ∈ (R/2, R)`` it gives any intermediate cortex layer.
     """
-    b = 0.05 * r_iso if band is None else band
-    centroids = nodes[tets].mean(axis=1)
-    r_c       = np.linalg.norm(centroids, axis=1)
-    # Cortex tets whose centroids sit outside r_iso. The boundary of this
-    # submesh has two surfaces: the outer pial (r ≈ R) and the inner
-    # iso-surface (r ≈ r_iso). The radial filter below selects the latter.
-    submask = cortex_mask & (r_c > r_iso)
-    return _submesh_surface_triangles(nodes, tets, submask, r_iso - b, r_iso + b)
+    scalar = np.linalg.norm(nodes, axis=1) - r_iso
+    return marching_tets_isosurface(nodes, tets, scalar)
 
 
 def sample_radial_seeds(

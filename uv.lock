@@ -1165,6 +1165,7 @@ dev = [
 ]
 viz = [
     { name = "napari", extra = ["all"] },
+    { name = "tqdm" },
 ]
 
 [package.metadata]
@@ -1188,6 +1189,7 @@ requires-dist = [
     { name = "pyvista" },
     { name = "rtree" },
     { name = "scipy" },
+    { name = "tqdm", marker = "extra == 'viz'" },
     { name = "trimesh" },
 ]
 provides-extras = ["dev", "viz"]
