@@ -218,7 +218,7 @@ def pial_contact_force_3d(
     n_nodes = nodes.shape[0]
     f_contact = np.zeros(3 * n_nodes)
 
-    h = mesh_spacing
+    h = mesh_spacing / 3.0    # Tallinen 3D: contact gap h = a/3
     K_a2 = K_bulk * mesh_spacing ** 2
 
     u_mat   = u.reshape(n_nodes, 3)
@@ -297,10 +297,15 @@ def pial_contact_force_3d(
         b1 = u_bary[inside]                                         # weight for v1
         b2 = v_bary[inside]                                         # weight for v2
 
+        # Tallinen 2014 p. 12671:
+        #   U = c·K·a²·(h−d)²/h  →  f = 2c·K·a²·(h−d)/h
+        # sharp:  c = 4  (Tallinen literal)
+        # smooth: c = 1  (quadratic, same energy scale, smooth at d = h)
+        # The /h is what makes (h−d)/h dimensionless so f has force units.
         if mode == 'sharp':
-            f_mag = 4.0 * K_a2 * (h - 0.5 * d_abs)
+            f_mag = 8.0 * K_a2 * (h - d_abs) / h
         else:  # 'smooth'
-            f_mag = 2.0 * K_a2 * (h - d_abs)
+            f_mag = 2.0 * K_a2 * (h - d_abs) / h
 
         # Direction: push the node along sign(d_signed) * n̂_f
         direction = np.sign(d_signed)[:, None] * n_hat[f][None, :]   # (k, 3)

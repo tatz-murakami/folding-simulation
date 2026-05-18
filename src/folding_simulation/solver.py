@@ -556,7 +556,7 @@ def _explicit_dr_tet_gpu(
         _allowed_gpu     = cp.asarray(np.ascontiguousarray(contact_allowed))
         _nodes_gpu_ref   = cp.asarray(np.ascontiguousarray(nodes))
         _f_contact_gpu   = cp.zeros(n_dof, dtype=cp.float64)
-        _h_contact       = float(mesh_spacing)        # Tallinen 3D: h = a
+        _h_contact       = float(mesh_spacing) / 3.0  # Tallinen 3D: h = a/3
         _K_a2_contact    = float(K_bulk) * float(mesh_spacing) ** 2
         _mode_int        = 0 if contact_mode == 'sharp' else 1
         # Brute-force kernel launch config (used by 'brute' fallback)

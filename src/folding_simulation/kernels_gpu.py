@@ -416,11 +416,15 @@ if HAS_GPU:
         if u_b < 0.0 or v_b < 0.0 or w_b < 0.0:
             return
 
-        # ---- Penalty magnitude (matches CPU contact.py) ----
+        # ---- Penalty magnitude (Tallinen 2014 p. 12671) ----
+        # Energy U = c·K·a²·(h−d)²/h gives force −dU/dd = 2c·K·a²·(h−d)/h.
+        # sharp:  c = 4 → f_mag = 8·K·a²·(h−d)/h
+        # smooth: c = 1 → f_mag = 2·K·a²·(h−d)/h
+        # The /h keeps (h−d)/h dimensionless so f_mag has units of force.
         if mode == 0:                              # 'sharp'
-            f_mag = 4.0 * K_a2 * (h - 0.5 * d_abs)
+            f_mag = 8.0 * K_a2 * (h - d_abs) / h
         else:                                       # 'smooth'
-            f_mag = 2.0 * K_a2 * (h - d_abs)
+            f_mag = 2.0 * K_a2 * (h - d_abs) / h
 
         sign = 1.0 if d_signed > 0.0 else -1.0
         Fx = f_mag * sign * nhx
@@ -626,10 +630,13 @@ if HAS_GPU:
                         if u_b < 0.0 or v_b < 0.0 or w_b < 0.0:
                             continue
 
+                        # Tallinen 2014: f = (8 or 2)·K·a²·(h−d)/h. The /h
+                        # is what makes (h−d)/h dimensionless so f has
+                        # units of force (K·a² = force).
                         if mode == 0:
-                            f_mag = 4.0 * K_a2 * (h - 0.5 * d_abs)
+                            f_mag = 8.0 * K_a2 * (h - d_abs) / h
                         else:
-                            f_mag = 2.0 * K_a2 * (h - d_abs)
+                            f_mag = 2.0 * K_a2 * (h - d_abs) / h
                         sign = 1.0 if d_signed > 0.0 else -1.0
                         Fx = f_mag * sign * nhx
                         Fy = f_mag * sign * nhy
