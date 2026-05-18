@@ -336,6 +336,7 @@ if HAS_GPU:
         pial_node_idx,     # (n_pial,)            int32
         pial_faces,        # (n_face, 3)          int32
         allowed_pairs,     # (n_pial, n_face)     bool
+        ref_side,          # (n_pial, n_face)     int8 — ±1 per pair
         nodes,             # (n_nodes, 3)         float64  — reference
         u_mat,             # (n_nodes, 3)         float64  — displacement
         h,                 # scalar               float64
@@ -386,15 +387,18 @@ if HAS_GPU:
         nhy = ny * inv_area
         nhz = nz * inv_area
 
-        # ---- Pial node (deformed) and signed-distance gate ----
+        # ---- Pial node (deformed) and sided-penetration gate ----
         p = pial_node_idx[i_idx]
         px = nodes[p, 0] + u_mat[p, 0]
         py = nodes[p, 1] + u_mat[p, 1]
         pz = nodes[p, 2] + u_mat[p, 2]
         relx = px - v0x;  rely = py - v0y;  relz = pz - v0z
         d_signed = relx * nhx + rely * nhy + relz * nhz
-        d_abs = d_signed if d_signed >= 0.0 else -d_signed
-        if d_abs >= h:
+        # Sided penetration:  positive within h on the correct side AND
+        # anywhere on the wrong side (grows unboundedly with depth).
+        ref_s = float(ref_side[i_idx, f_idx])
+        penetration = h - ref_s * d_signed
+        if penetration <= 0.0:
             return
 
         # ---- Foot point + barycentric in-triangle test ----
@@ -416,20 +420,20 @@ if HAS_GPU:
         if u_b < 0.0 or v_b < 0.0 or w_b < 0.0:
             return
 
-        # ---- Penalty magnitude (Tallinen 2014 p. 12671) ----
-        # Energy U = c·K·a²·(h−d)²/h gives force −dU/dd = 2c·K·a²·(h−d)/h.
-        # sharp:  c = 4 → f_mag = 8·K·a²·(h−d)/h
-        # smooth: c = 1 → f_mag = 2·K·a²·(h−d)/h
-        # The /h keeps (h−d)/h dimensionless so f_mag has units of force.
+        # ---- Sided penalty magnitude (extension of Tallinen) ----
+        # Energy U = (c/h)·K·a²·penetration²  with penetration = h − ref_s·d_signed.
+        # Force = −dU/dd · ref_s · n̂  =  (2c/h)·K·a²·penetration · ref_s · n̂.
+        # sharp:  c = 4 → f_mag = 8·K·a²·penetration/h
+        # smooth: c = 1 → f_mag = 2·K·a²·penetration/h
         if mode == 0:                              # 'sharp'
-            f_mag = 8.0 * K_a2 * (h - d_abs) / h
+            f_mag = 8.0 * K_a2 * penetration / h
         else:                                       # 'smooth'
-            f_mag = 2.0 * K_a2 * (h - d_abs) / h
+            f_mag = 2.0 * K_a2 * penetration / h
 
-        sign = 1.0 if d_signed > 0.0 else -1.0
-        Fx = f_mag * sign * nhx
-        Fy = f_mag * sign * nhy
-        Fz = f_mag * sign * nhz
+        # Direction: always toward the *reference* side (ref_s · n̂).
+        Fx = f_mag * ref_s * nhx
+        Fy = f_mag * ref_s * nhy
+        Fz = f_mag * ref_s * nhz
 
         # ---- Atomic scatter: +F on contact node; bary-weighted −F on face ----
         cuda.atomic.add(f_contact, 3 * p + 0,  Fx)
@@ -499,6 +503,7 @@ if HAS_GPU:
         pial_node_idx,    # (n_pial,)            int32
         pial_faces,       # (n_face, 3)          int32
         allowed_pairs,    # (n_pial, n_face)     bool
+        ref_side,         # (n_pial, n_face)     int8 — ±1 per pair
         sort_order,       # (n_pial,)            int64 — cp.argsort output
         cell_starts,      # (n_cells + 1,)       int32 — searchsorted output
         nodes,            # (n_nodes, 3)         float64 — reference
@@ -612,8 +617,10 @@ if HAS_GPU:
                         rely = py - v0y
                         relz = pz - v0z
                         d_signed = relx * nhx + rely * nhy + relz * nhz
-                        d_abs = d_signed if d_signed >= 0.0 else -d_signed
-                        if d_abs >= h:
+                        # Sided penetration (see pial_contact_kernel for details).
+                        ref_s = float(ref_side[i_idx, f_idx])
+                        penetration = h - ref_s * d_signed
+                        if penetration <= 0.0:
                             continue
 
                         foot_x = px - d_signed * nhx
@@ -630,17 +637,15 @@ if HAS_GPU:
                         if u_b < 0.0 or v_b < 0.0 or w_b < 0.0:
                             continue
 
-                        # Tallinen 2014: f = (8 or 2)·K·a²·(h−d)/h. The /h
-                        # is what makes (h−d)/h dimensionless so f has
-                        # units of force (K·a² = force).
+                        # Sided penalty (see pial_contact_kernel for details).
+                        # f = (2c/h)·K·a²·penetration · ref_s · n̂; sharp c=4, smooth c=1.
                         if mode == 0:
-                            f_mag = 8.0 * K_a2 * (h - d_abs) / h
+                            f_mag = 8.0 * K_a2 * penetration / h
                         else:
-                            f_mag = 2.0 * K_a2 * (h - d_abs) / h
-                        sign = 1.0 if d_signed > 0.0 else -1.0
-                        Fx = f_mag * sign * nhx
-                        Fy = f_mag * sign * nhy
-                        Fz = f_mag * sign * nhz
+                            f_mag = 2.0 * K_a2 * penetration / h
+                        Fx = f_mag * ref_s * nhx
+                        Fy = f_mag * ref_s * nhy
+                        Fz = f_mag * ref_s * nhz
 
                         cuda.atomic.add(f_contact, 3 * p + 0, Fx)
                         cuda.atomic.add(f_contact, 3 * p + 1, Fy)
@@ -715,6 +720,7 @@ if HAS_GPU:
         pial_faces_c[0, 1] = 1
         pial_faces_c[0, 2] = 2
         allowed_c   = cp.ones((1, 1), dtype=cp.bool_)
+        ref_side_c  = cp.ones((1, 1), dtype=cp.int8)
         nodes_c     = cp.zeros((4, 3), dtype=cp.float64)
         nodes_c[1, 0] = 1.0
         nodes_c[2, 1] = 1.0
@@ -722,7 +728,7 @@ if HAS_GPU:
         u_mat_c     = cp.zeros((4, 3), dtype=cp.float64)
         f_contact_c = cp.zeros(12, dtype=cp.float64)
         pial_contact_kernel[(1, 1), (16, 16)](
-            pial_idx_c, pial_faces_c, allowed_c,
+            pial_idx_c, pial_faces_c, allowed_c, ref_side_c,
             nodes_c, u_mat_c, 1.0, 1.0, 0, f_contact_c,
         )
 
@@ -735,7 +741,7 @@ if HAS_GPU:
         sort_order_c  = cp.zeros(1, dtype=cp.int64)
         cell_starts_c = cp.zeros(9, dtype=cp.int32)   # n_cells+1 for 2³ grid
         pial_contact_hash_kernel[1, 32](
-            pial_idx_c, pial_faces_c, allowed_c,
+            pial_idx_c, pial_faces_c, allowed_c, ref_side_c,
             sort_order_c, cell_starts_c,
             nodes_c, u_mat_c,
             0.0, 0.0, 0.0, 1.0, 2, 2, 2,

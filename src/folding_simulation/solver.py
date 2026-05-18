@@ -27,7 +27,7 @@ from .fem import (assemble, assemble_residual, assemble_residual_cst,
                   compute_strain_energy_cst)
 from .contact import (
     contact_penalty_force, apply_lateral_contact_projection,
-    pial_contact_force_3d, precompute_ref_allowed_pairs,
+    pial_contact_force_3d, precompute_ref_allowed_pairs, precompute_ref_side,
 )
 
 
@@ -205,7 +205,7 @@ def _explicit_dr_gpu(
     dN_all, vols_or_areas, F_g_inv_all,
     mesh_spacing, K_bulk, tol, max_iter, profile, point_force, pial_node_idx,
     contact_x_boundary=0.0, contact_right_wall=False,
-    pial_faces=None, contact_allowed=None,
+    pial_faces=None, contact_allowed=None, contact_ref_side=None,
     contact_mode='sharp', contact_algorithm='hash',
     fire=False,
     fire_dt_factor=10.0, fire_N_min=5, fire_f_inc=1.1,
@@ -243,7 +243,8 @@ def _explicit_dr_gpu(
             dN_all, vols_or_areas, F_g_inv_all,
             mesh_spacing, K_bulk, tol, max_iter, profile, point_force,
             pial_node_idx=pial_node_idx, pial_faces=pial_faces,
-            contact_allowed=contact_allowed, contact_mode=contact_mode,
+            contact_allowed=contact_allowed, contact_ref_side=contact_ref_side,
+            contact_mode=contact_mode,
             contact_algorithm=contact_algorithm,
             fire=fire,
             fire_dt_factor=fire_dt_factor, fire_N_min=fire_N_min, fire_f_inc=fire_f_inc,
@@ -367,6 +368,9 @@ def _explicit_dr_cst_gpu(
             if profile: _tick("kernel_residual", t0)
 
             if not bool(_ok_gpu.all()):
+                n_inv = int((~_ok_gpu).sum())
+                print(f"    DR (GPU CST) rejected at iter {iteration}: "
+                      f"element inversion (det(F_e) <= 0) in {n_inv} element(s)")
                 return cp.asnumpy(u_gpu), False
 
             if profile: t0 = time.perf_counter()
@@ -384,6 +388,8 @@ def _explicit_dr_cst_gpu(
             if profile: _tick("norm", t0)
 
             if not np.isfinite(res_sq):
+                print(f"    DR (GPU CST) rejected at iter {iteration}: "
+                      f"residual went non-finite (NaN/Inf)")
                 return cp.asnumpy(u_gpu), False
 
             if res_norm_0 is None:
@@ -473,7 +479,8 @@ def _explicit_dr_tet_gpu(
     nodes, elements, u, mu_field, lam_field, fixed_dofs,
     dN_all, vols, F_g_inv_all,
     mesh_spacing, K_bulk, tol, max_iter, profile, point_force,
-    pial_node_idx=None, pial_faces=None, contact_allowed=None,
+    pial_node_idx=None, pial_faces=None,
+    contact_allowed=None, contact_ref_side=None,
     contact_mode='sharp', contact_algorithm='hash',
     fire=False,
     fire_dt_factor=10.0, fire_N_min=5, fire_f_inc=1.1,
@@ -546,6 +553,7 @@ def _explicit_dr_tet_gpu(
         pial_node_idx is not None
         and pial_faces is not None
         and contact_allowed is not None
+        and contact_ref_side is not None
     )
     if _contact_active:
         from .kernels_gpu import (
@@ -554,6 +562,7 @@ def _explicit_dr_tet_gpu(
         _pial_idx_gpu    = cp.asarray(np.ascontiguousarray(pial_node_idx, dtype=np.int32))
         _pial_faces_gpu  = cp.asarray(np.ascontiguousarray(pial_faces, dtype=np.int32))
         _allowed_gpu     = cp.asarray(np.ascontiguousarray(contact_allowed))
+        _ref_side_gpu    = cp.asarray(np.ascontiguousarray(contact_ref_side, dtype=np.int8))
         _nodes_gpu_ref   = cp.asarray(np.ascontiguousarray(nodes))
         _f_contact_gpu   = cp.zeros(n_dof, dtype=cp.float64)
         _h_contact       = float(mesh_spacing) / 3.0  # Tallinen 3D: h = a/3
@@ -635,6 +644,9 @@ def _explicit_dr_tet_gpu(
             if profile: _tick("kernel_residual", t0)
 
             if not bool(_ok_gpu.all()):
+                n_inv = int((~_ok_gpu).sum())
+                print(f"    DR (GPU tet) rejected at iter {iteration}: "
+                      f"element inversion (det(F_e) <= 0) in {n_inv} element(s)")
                 return cp.asnumpy(u_gpu), False
 
             if profile: t0 = time.perf_counter()
@@ -652,6 +664,8 @@ def _explicit_dr_tet_gpu(
             if profile: _tick("norm", t0)
 
             if not np.isfinite(res_sq):
+                print(f"    DR (GPU tet) rejected at iter {iteration}: "
+                      f"residual went non-finite (NaN/Inf)")
                 return cp.asnumpy(u_gpu), False
 
             if res_norm_0 is None:
@@ -696,7 +710,7 @@ def _explicit_dr_tet_gpu(
                         _sorted_ids, _cell_ids_range).astype(cp.int32)
                     # 3. query kernel: 1 thread / face
                     pial_contact_hash_kernel[_hashq_blocks, _hashq_threads](
-                        _pial_idx_gpu, _pial_faces_gpu, _allowed_gpu,
+                        _pial_idx_gpu, _pial_faces_gpu, _allowed_gpu, _ref_side_gpu,
                         _sort_order, _cell_starts,
                         _nodes_gpu_ref, u_mat_gpu,
                         _origin_x, _origin_y, _origin_z, _inv_c,
@@ -705,7 +719,7 @@ def _explicit_dr_tet_gpu(
                     )
                 else:   # 'brute' — all-pairs scan
                     pial_contact_kernel[_ct_blocks, _ct_threads](
-                        _pial_idx_gpu, _pial_faces_gpu, _allowed_gpu,
+                        _pial_idx_gpu, _pial_faces_gpu, _allowed_gpu, _ref_side_gpu,
                         _nodes_gpu_ref, u_mat_gpu,
                         _h_contact, _K_a2_contact, _mode_int, _f_contact_gpu,
                     )
@@ -783,6 +797,7 @@ def explicit_dr(
     contact_right_wall: bool = False,
     pial_faces: np.ndarray | None = None,
     contact_allowed: np.ndarray | None = None,
+    contact_ref_side: np.ndarray | None = None,
     contact_mode: str = 'sharp',
     contact_algorithm: str = 'hash',
     fire: bool = False,
@@ -840,6 +855,7 @@ def explicit_dr(
             mesh_spacing, K_bulk, tol, max_iter, profile, point_force, pial_node_idx,
             contact_x_boundary=contact_x_boundary, contact_right_wall=contact_right_wall,
             pial_faces=pial_faces, contact_allowed=contact_allowed,
+            contact_ref_side=contact_ref_side,
             contact_mode=contact_mode, contact_algorithm=contact_algorithm,
             fire=fire,
             fire_dt_factor=fire_dt_factor, fire_N_min=fire_N_min, fire_f_inc=fire_f_inc,
@@ -927,6 +943,9 @@ def explicit_dr(
                     if profile: _tick("kernel_residual", t0)
 
                     if not _ok.all():
+                        n_inv = int((~_ok).sum())
+                        print(f"    DR (CPU CST) rejected at iter {iteration}: "
+                              f"element inversion (det(F_e) <= 0) in {n_inv} element(s)")
                         return u, False
 
                     if profile: t0 = time.perf_counter()
@@ -941,7 +960,9 @@ def explicit_dr(
                         dN_all=dN_all, vols=vols_or_areas, F_g_inv_all=F_g_inv_all,
                     )
                     if profile: _tick("assemble_R", t0)
-            except ValueError:
+            except ValueError as _err:
+                print(f"    DR (CPU) rejected at iter {iteration}: "
+                      f"assemble raised ValueError ({_err})")
                 return u, False
 
             # Apply BCs: zero force at fixed DOFs
@@ -955,6 +976,8 @@ def explicit_dr(
             if profile: _tick("norm", t0)
 
             if not np.isfinite(res_sq):
+                print(f"    DR (CPU) rejected at iter {iteration}: "
+                      f"residual went non-finite (NaN/Inf)")
                 return u, False
 
             if res_norm_0 is None:
@@ -988,9 +1011,11 @@ def explicit_dr(
                     f_total += contact_penalty_force(
                         pial_node_idx, nodes, u, mesh_spacing, K_bulk,
                         x_boundary=contact_x_boundary, right_wall=contact_right_wall)
-                elif pial_faces is not None and contact_allowed is not None:
+                elif pial_faces is not None and contact_allowed is not None \
+                        and contact_ref_side is not None:
                     f_total += pial_contact_force_3d(
                         pial_node_idx, pial_faces, contact_allowed,
+                        contact_ref_side,
                         nodes, u, mesh_spacing, K_bulk, mode=contact_mode)
                 if profile: _tick("contact", t0_c)
 
@@ -1208,6 +1233,7 @@ class Simulation:
         # 3D self-contact: precompute the reference-frame allowed-pair mask
         # once so the per-iter contact call only does the spatial query.
         self.contact_allowed = None
+        self.contact_ref_side = None
         # GPU-side mirrors (created lazily when device='gpu' is first used)
         self.contact_pial_idx_gpu = None
         self.contact_pial_faces_gpu = None
@@ -1228,6 +1254,16 @@ class Simulation:
             n_total   = self.contact_allowed.size
             print(f"  Allowed (node, face) pairs: {n_allowed}/{n_total} "
                   f"({100*n_allowed/n_total:.1f}%)")
+            # Sided contact: reference-frame side per (node, face) pair.
+            # Lets the penalty drive nodes back across faces they've
+            # crossed. See CLAUDE.md "Known Deviations".
+            print(f"  Precomputing sided-contact ref_side mask...")
+            self.contact_ref_side = precompute_ref_side(
+                self.nodes, self.pial_node_idx, self.pial_faces)
+            n_pos = int((self.contact_ref_side > 0).sum())
+            print(f"  ref_side: +1 → {n_pos}/{self.contact_ref_side.size} "
+                  f"({100*n_pos/self.contact_ref_side.size:.1f}%), "
+                  f"−1 → {self.contact_ref_side.size - n_pos}")
 
         # g-field shape with optional random perturbation (Tallinen: noise in g field)
         self.g_shape = g_field_shape
@@ -1471,6 +1507,7 @@ class Simulation:
                             contact_right_wall=self.contact_right_wall,
                             pial_faces=self.pial_faces,
                             contact_allowed=self.contact_allowed,
+                            contact_ref_side=self.contact_ref_side,
                             contact_mode=self.contact_mode,
                             contact_algorithm=self.contact_algorithm,
                             fire=fire,

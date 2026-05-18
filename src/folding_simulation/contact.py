@@ -175,10 +175,56 @@ def precompute_ref_allowed_pairs(
     return allowed
 
 
+def precompute_ref_side(
+    nodes: np.ndarray,
+    pial_node_idx: np.ndarray,
+    pial_faces: np.ndarray,
+    chunk: int = 256,
+) -> np.ndarray:
+    """
+    Sign of reference-frame signed distance for each (pial-node, pial-face)
+    pair.  Used by the *sided* self-contact penalty to drive nodes back
+    across a face after they have crossed to the wrong side.
+
+    For each pial node p and pial face f in the *undeformed* mesh:
+        d_signed_ref = (p_ref − v0_ref) · n̂_ref
+    The sign (+1 / −1) of this scalar is the "right side" for that pair —
+    the contact penalty force always points toward that side.
+
+    Returns
+    -------
+    ref_side : (n_pial, n_face) int8 — values +1 or −1.
+    """
+    n_pial = len(pial_node_idx)
+    n_face = pial_faces.shape[0]
+
+    face_verts = nodes[pial_faces]                              # (n_face, 3, 3)
+    v0   = face_verts[:, 0]
+    e1   = face_verts[:, 1] - v0
+    e2   = face_verts[:, 2] - v0
+    nhat = np.cross(e1, e2)
+    nlen = np.linalg.norm(nhat, axis=1, keepdims=True)
+    nhat = nhat / np.maximum(nlen, 1e-14)
+
+    pial_ref = nodes[pial_node_idx]                             # (n_pial, 3)
+
+    ref_side = np.empty((n_pial, n_face), dtype=np.int8)
+    # Chunk over pial nodes to keep the intermediate (chunk, n_face, 3)
+    # tensor under memory limits — full broadcast would be n_pial*n_face*3
+    # floats (~4 GB at production scale).
+    for s in range(0, n_pial, chunk):
+        e = min(s + chunk, n_pial)
+        rel = pial_ref[s:e, None, :] - v0[None, :, :]           # (chunk, n_face, 3)
+        d_signed = (rel * nhat[None, :, :]).sum(axis=2)         # (chunk, n_face)
+        ref_side[s:e] = np.where(d_signed >= 0.0, 1, -1).astype(np.int8)
+    return ref_side
+
+
 def pial_contact_force_3d(
     pial_node_idx: np.ndarray,
     pial_faces: np.ndarray,
     allowed_pairs: np.ndarray,
+    ref_side: np.ndarray,
     nodes: np.ndarray,
     u: np.ndarray,
     mesh_spacing: float,
@@ -186,27 +232,33 @@ def pial_contact_force_3d(
     mode: str = 'sharp',
 ) -> np.ndarray:
     """
-    Tallinen 3D node-face self-contact penalty force.
+    3D node-face self-contact penalty force — sided extension of Tallinen.
 
-    For each pial node p and pial triangle f passing the spatial filter
-    (deformed distance < h = a) AND the allowed_pairs reference filter:
-      • Find the foot point P of p on the face plane
-      • If P lies inside the triangle (bary coords ≥ 0) and 0 < d < h, apply:
-            'sharp'  : F_node = +4Ka²(h − d/2) · n̂_f   (jumps to 0 at d=h)
-            'smooth' : F_node = +2Ka²(h − d)   · n̂_f   (decays smoothly to 0)
-        The opposite force is distributed onto the three face vertices with
-        barycentric weights.
+    Differs from Tallinen 2014 only in that the penalty is *sided*: for each
+    (pial-node, pial-face) pair we know — from the reference configuration
+    — which side of the face the node should sit on (`ref_side`, ±1).
+    Penetration is measured as
+
+        penetration = max(0, h − ref_side · d_signed)
+
+    so the force activates within `h` of the face on the *correct* side
+    (matches Tallinen) AND on the entire wrong side, with magnitude
+    growing as the node moves deeper into the wrong half-space.  The
+    force on the node is always along `ref_side · n̂` — toward the
+    reference side.  See CLAUDE.md "Known Deviations" for rationale.
 
     Parameters
     ----------
     pial_node_idx : (n_pial,)  global pial node indices
     pial_faces    : (n_face,3) face triangles, global node indices
     allowed_pairs : (n_pial, n_face) bool — from precompute_ref_allowed_pairs
+    ref_side      : (n_pial, n_face) int8 — from precompute_ref_side; +1 or −1
     nodes         : (n_nodes, 3) reference coordinates
     u             : (3*n_nodes,) displacement vector
-    mesh_spacing  : characteristic element size a (sets h = a)
+    mesh_spacing  : characteristic element size a (sets h = a/3)
     K_bulk        : bulk modulus K
-    mode          : 'sharp' (default; Tallinen literal) or 'smooth'
+    mode          : 'sharp' (default; Tallinen prefactor 4) or 'smooth'
+                    (prefactor 1, gentler)
 
     Returns
     -------
@@ -256,18 +308,20 @@ def pial_contact_force_3d(
         p_pos = pial_def[cand]                                      # (k, 3)
         rel   = p_pos - v0[f]                                       # (k, 3)
         d_signed = rel @ n_hat[f]                                   # (k,)
-        # Take both sides: a node penetrating from below has d<0 with
-        # this orientation. We push along sign(d_signed) so the force
-        # always drives the node away from the face plane.
-        d_abs = np.abs(d_signed)
-        in_band = d_abs < h
+        # Sided penetration: penetration = h - ref_side · d_signed.
+        # Positive whenever the node is within h on the correct side OR
+        # anywhere on the wrong side (and grows unboundedly with depth).
+        ref_s   = ref_side[cand, f].astype(np.float64)              # (k,) ±1
+        penetration = h - ref_s * d_signed                          # (k,)
+        in_band = penetration > 0.0
         if not in_band.any():
             continue
 
-        cand    = cand[in_band]
-        p_pos   = p_pos[in_band]
-        d_signed = d_signed[in_band]
-        d_abs    = d_abs[in_band]
+        cand        = cand[in_band]
+        p_pos       = p_pos[in_band]
+        d_signed    = d_signed[in_band]
+        ref_s       = ref_s[in_band]
+        penetration = penetration[in_band]
 
         # Barycentric coords of the foot point P = p - d_signed * n_hat
         # Solve [e1 e2] [u, v]^T = (P - v0) in-plane.
@@ -290,25 +344,25 @@ def pial_contact_force_3d(
         if not inside.any():
             continue
 
-        cand    = cand[inside]
-        d_signed = d_signed[inside]
-        d_abs    = d_abs[inside]
+        cand        = cand[inside]
+        ref_s       = ref_s[inside]
+        penetration = penetration[inside]
         b0 = w_bary[inside]                                         # weight for v0
         b1 = u_bary[inside]                                         # weight for v1
         b2 = v_bary[inside]                                         # weight for v2
 
-        # Tallinen 2014 p. 12671:
-        #   U = c·K·a²·(h−d)²/h  →  f = 2c·K·a²·(h−d)/h
-        # sharp:  c = 4  (Tallinen literal)
-        # smooth: c = 1  (quadratic, same energy scale, smooth at d = h)
-        # The /h is what makes (h−d)/h dimensionless so f has force units.
+        # Sided penalty:
+        #   U = (c/h) · K · a² · penetration²
+        #   f = -dU/d(d_signed) · ref_s · n̂  →  (2c/h) · K · a² · penetration · ref_s · n̂
+        # sharp:  c = 4 → coeff 8/h
+        # smooth: c = 1 → coeff 2/h
         if mode == 'sharp':
-            f_mag = 8.0 * K_a2 * (h - d_abs) / h
+            f_mag = 8.0 * K_a2 * penetration / h
         else:  # 'smooth'
-            f_mag = 2.0 * K_a2 * (h - d_abs) / h
+            f_mag = 2.0 * K_a2 * penetration / h
 
-        # Direction: push the node along sign(d_signed) * n̂_f
-        direction = np.sign(d_signed)[:, None] * n_hat[f][None, :]   # (k, 3)
+        # Direction: along ref_s · n̂_f — always toward the reference side.
+        direction = ref_s[:, None] * n_hat[f][None, :]               # (k, 3)
         F_node    = f_mag[:, None] * direction                       # (k, 3)
 
         # Scatter to global f_contact
