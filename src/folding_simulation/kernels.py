@@ -75,7 +75,7 @@ def _pk1_only(F_e, mu, lam):
 
     P = c1*F + c2*F^{-T}
       c1 = mu*J^{-2/3}
-      c2 = K*(J-1)*J - c1*I1bar/3,  I1bar = I1*J^{-2/3}
+      c2 = K*(J-1)*J - c1*I1/3            (raw I1; chain rule, see material.py)
 
     Returns
     -------
@@ -92,9 +92,8 @@ def _pk1_only(F_e, mu, lam):
     for i in range(3):
         for j in range(3):
             I1 += F_e[i, j] * F_e[i, j]
-    I1bar = I1 * J23
     c1 = mu * J23
-    c2 = K * (J - 1.0) * J - c1 * I1bar / 3.0
+    c2 = K * (J - 1.0) * J - c1 * I1 / 3.0
     F_inv = _inv3(F_e)
     P = np.empty((3, 3))
     for i in range(3):
@@ -116,7 +115,7 @@ def _pk1_and_tangent(F_e, mu, lam):
       + c3 * F^{-T}[i,j]*F^{-T}[k,l]
       - c2 * F^{-1}[j,k]*F^{-1}[l,i]
 
-    where c3 = K*(2J-1)*J + 2*c1*I1bar/9
+    where c3 = K*(2J-1)*J + 2*c1*I1/9   (raw I1; chain rule, see material.py)
 
     Returns
     -------
@@ -135,10 +134,9 @@ def _pk1_and_tangent(F_e, mu, lam):
     for i in range(3):
         for j in range(3):
             I1 += F_e[i, j] * F_e[i, j]
-    I1bar = I1 * J23
     c1 = mu * J23
-    c2 = K * (J - 1.0) * J - c1 * I1bar / 3.0
-    c3 = K * (2.0 * J - 1.0) * J + 2.0 * c1 * I1bar / 9.0
+    c2 = K * (J - 1.0) * J - c1 * I1 / 3.0
+    c3 = K * (2.0 * J - 1.0) * J + 2.0 * c1 * I1 / 9.0
 
     F_inv = _inv3(F_e)
     P = np.empty((3, 3))

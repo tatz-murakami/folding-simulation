@@ -146,6 +146,7 @@ if HAS_GPU:
             return
 
         # PK1 stress: P = c1*F_e + c2*F_e^{-T}
+        # c2 uses raw I1 (NOT I1·J^{-2/3}) — see material.py chain-rule note.
         mu  = mu_field[e]
         lam = lam_field[e]
         K   = lam + 2.0 / 3.0 * mu
@@ -154,9 +155,8 @@ if HAS_GPU:
         for i in range(3):
             for j in range(3):
                 I1 += F_e[i, j] * F_e[i, j]
-        I1bar = I1 * J23
         c1 = mu * J23
-        c2 = K * (J - 1.0) * J - c1 * I1bar / 3.0
+        c2 = K * (J - 1.0) * J - c1 * I1 / 3.0
 
         F_inv = cuda.local.array((3, 3), dtype=float64)
         _inv3_cuda(F_e, F_inv)
@@ -276,6 +276,7 @@ if HAS_GPU:
             return
 
         # Neo-Hookean PK1: P = c1*F_e + c2*F_e^{-T}
+        # c2 uses raw I1 (NOT I1·J^{-2/3}) — see material.py chain-rule note.
         mu  = mu_field[e]
         lam = lam_field[e]
         K   = lam + 2.0 / 3.0 * mu
@@ -284,9 +285,8 @@ if HAS_GPU:
         for i in range(3):
             for j in range(3):
                 I1 += F_e[i, j] * F_e[i, j]
-        I1bar = I1 * J23
         c1 = mu * J23
-        c2 = K * (J - 1.0) * J - c1 * I1bar / 3.0
+        c2 = K * (J - 1.0) * J - c1 * I1 / 3.0
 
         F_inv = cuda.local.array((3, 3), dtype=float64)
         _inv3_cuda(F_e, F_inv)

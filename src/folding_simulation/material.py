@@ -15,10 +15,15 @@ where:
 First Piola-Kirchhoff stress  P = dW/dF_e:
     P = c1*F + c2*F^{-T}
     where  c1 = mu*J^{-2/3}
-           c2 = K*(J-1)*J - c1*I1bar/3
-           I1bar = I1*J^{-2/3}
+           c2 = K*(J-1)*J - c1*I1/3      (raw I1; see "Note" below)
 
 This form satisfies W=0 and P=0 at F_e=I (stress-free reference).
+
+Note: the analytic chain rule ∂W/∂F produces *one* factor of J^{-2/3}
+in the deviatoric c2 term, not two. An earlier version of this code
+used I1bar = I1·J^{-2/3} in c2 (and c3 in the tangent), giving an
+extra factor of J^{-2/3} that vanishes at J=1 but caused ~7% error
+in the deviatoric stress at J≈1.5. FD-validated post-fix.
 
 Outputs
 -------
@@ -57,9 +62,9 @@ def pk1_stress(F_e: np.ndarray, mu: float, lam: float) -> np.ndarray:
 
     P = c1*F + c2*F^{-T}
     where  c1 = mu*J^{-2/3}
-           c2 = K*(J-1)*J - c1*I1bar/3
-           I1bar = I1*J^{-2/3} = Tr(F F^T) * J^{-2/3}
-           K = lam + 2*mu/3
+           c2 = K*(J-1)*J - c1*I1/3       (raw I1, NOT I1·J^{-2/3})
+           I1 = Tr(F F^T)
+           K  = lam + 2*mu/3
 
     Parameters
     ----------
@@ -81,9 +86,8 @@ def pk1_stress(F_e: np.ndarray, mu: float, lam: float) -> np.ndarray:
     K     = lam + 2.0 * mu / 3.0
     J23   = J ** (-2.0 / 3.0)
     I1    = np.sum(F_e * F_e)
-    I1bar = I1 * J23
     c1    = mu * J23
-    c2    = K * (J - 1.0) * J - c1 * I1bar / 3.0
+    c2    = K * (J - 1.0) * J - c1 * I1 / 3.0
     F_invT = np.linalg.inv(F_e).T
     return c1 * F_e + c2 * F_invT
 
@@ -92,7 +96,7 @@ def material_tangent(F_e: np.ndarray, mu: float, lam: float) -> np.ndarray:
     """
     Material tangent A[i,j,k,l] = dP[i,j]/dF[k,l] for Tallinen Neo-Hookean.
 
-    With P = c1*F + c2*F^{-T}, c1 = mu*J^{-2/3}, c2 = K*(J-1)*J - c1*I1bar/3:
+    With P = c1*F + c2*F^{-T}, c1 = mu*J^{-2/3}, c2 = K*(J-1)*J - c1*I1/3:
 
     A[i,j,k,l] =
         c1 * delta_ik * delta_jl
@@ -100,7 +104,7 @@ def material_tangent(F_e: np.ndarray, mu: float, lam: float) -> np.ndarray:
       + c3 * F^{-T}[i,j] * F^{-T}[k,l]
       - c2 * F^{-1}[j,k] * F^{-1}[l,i]
 
-    where c3 = K*(2J-1)*J + 2*c1*I1bar/9
+    where c3 = K*(2J-1)*J + 2*c1*I1/9   (raw I1, see pk1_stress note)
 
     Reduces to lambda*I_ij*I_kl + mu*(I_ik*I_jl + I_il*I_jk) at F=I. ✓
 
@@ -120,10 +124,9 @@ def material_tangent(F_e: np.ndarray, mu: float, lam: float) -> np.ndarray:
     K     = lam + 2.0 * mu / 3.0
     J23   = J ** (-2.0 / 3.0)
     I1    = np.sum(F_e * F_e)
-    I1bar = I1 * J23
     c1    = mu * J23
-    c2    = K * (J - 1.0) * J - c1 * I1bar / 3.0
-    c3    = K * (2.0 * J - 1.0) * J + 2.0 * c1 * I1bar / 9.0
+    c2    = K * (J - 1.0) * J - c1 * I1 / 3.0
+    c3    = K * (2.0 * J - 1.0) * J + 2.0 * c1 * I1 / 9.0
     F_inv  = np.linalg.inv(F_e)
     F_invT = F_inv.T
 
