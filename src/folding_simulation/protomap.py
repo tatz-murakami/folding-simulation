@@ -131,6 +131,7 @@ def protomap_from_png(
     R: float,
     projection: str = 'lambert',
     hemisphere_axis: str = '+z',
+    rotation_deg: float = 0.0,
     g_black: float = 1.0,
     g_white: float = 2.5,
 ) -> np.ndarray:
@@ -164,6 +165,11 @@ def protomap_from_png(
         Which axis points toward the disk centre (the "top" of the
         hemisphere). Centroids on the opposite hemisphere return
         ``g_black``.
+    rotation_deg : float, default 0.0
+        In-plane rotation (around the projection axis) of the
+        painted pattern, in degrees. Positive = counter-clockwise
+        when viewed from the chosen ``+axis`` looking toward the
+        origin. 180 flips the disk; 90 rotates it a quarter-turn.
     g_black : float, default 1.0
         Modulation for fully-black or transparent pixels — the
         baseline "no modulation".
@@ -204,6 +210,16 @@ def protomap_from_png(
 
     # Project to disk (u, v) ∈ unit disk; nan on wrong hemisphere.
     u, v = _project_to_disk(d, projection)
+
+    # In-plane rotation: positive `rotation_deg` rotates the painted
+    # pattern CCW (viewed from +axis). Implemented by sampling at the
+    # un-rotated point — i.e. rotate (u, v) by −rotation_deg.
+    if rotation_deg != 0.0:
+        theta = np.radians(rotation_deg)
+        ct, st = np.cos(theta), np.sin(theta)
+        u_new =  u * ct + v * st
+        v_new = -u * st + v * ct
+        u, v = u_new, v_new
 
     # Image pixel coordinates of the inscribed disk:
     #   centre = (W/2, H/2), radius = min(H, W)/2.
