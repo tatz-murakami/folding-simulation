@@ -28,7 +28,11 @@
       "Bash(~/app/miniconda3/envs/folding-dolfinx/bin/python -c \"import dolfinx, petsc4py, ufl, basix, gmsh, meshio, pyvista; print\\('dolfinx', dolfinx.__version__\\); print\\('petsc4py', petsc4py.__version__\\); print\\('ufl', ufl.__version__\\); print\\('basix', basix.__version__\\)\")",
       "Bash(~/app/miniconda3/envs/folding-dolfinx/bin/python -m ipykernel install --user --name folding-dolfinx --display-name \"Python \\(folding-dolfinx\\)\")",
       "Bash(~/app/miniconda3/envs/folding-dolfinx/bin/python *)",
-      "Bash(~/app/miniconda3/condabin/conda search *)"
+      "Bash(~/app/miniconda3/condabin/conda search *)",
+      "Bash(pdftotext /home/tmurakami/src/folding_simulation/references/tallinen-et-al-2014-gyrification-from-constrained-cortical-expansion.pdf -)",
+      "Bash(pdftotext /home/tmurakami/src/folding_simulation/references/pnas.201406015si.pdf -)",
+      "Bash(pdftotext /home/tmurakami/src/folding_simulation/references/NatPhysics2016.pdf -)",
+      "Bash(pdftotext -layout references/NatPhysics2016.pdf -)"
     ]
   }
 }

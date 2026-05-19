@@ -217,6 +217,7 @@ if HAS_GPU:
         elements, u_mat,
         mu_field, lam_field,
         dN_all, vols, F_g_inv_all,
+        material_model,
         R_all, ok_all,
     ):
         """
@@ -226,15 +227,21 @@ if HAS_GPU:
 
         Parameters (all device arrays)
         ----------
-        elements    : (n_elems, 4)  int32
-        u_mat       : (n_nodes, 3)  float64
-        mu_field    : (n_elems,)
-        lam_field   : (n_elems,)
-        dN_all      : (n_elems, 4, 3)
-        vols        : (n_elems,)
-        F_g_inv_all : (n_elems, 3, 3)
-        R_all       : (n_elems, 12)  — output, pre-zeroed by caller
-        ok_all      : (n_elems,) bool — output, pre-set to True by caller
+        elements       : (n_elems, 4)  int32
+        u_mat          : (n_nodes, 3)  float64
+        mu_field       : (n_elems,)
+        lam_field      : (n_elems,)
+        dN_all         : (n_elems, 4, 3)
+        vols           : (n_elems,)
+        F_g_inv_all    : (n_elems, 3, 3)
+        material_model : int — 0 tallinen (default), 1 tallinen_invertible.
+                         See material.py for the formulas. On Tallinen,
+                         J <= 0 sets ok_all=False and zeroes the row;
+                         on tallinen_invertible, J <= 0 still sets
+                         ok_all=False (warning flag) but the row is
+                         filled with the |J|-extension stress.
+        R_all          : (n_elems, 12)  — output, pre-zeroed by caller
+        ok_all         : (n_elems,) bool — output, pre-set to True by caller
         """
         e = cuda.grid(1)
         if e >= elements.shape[0]:
@@ -267,26 +274,55 @@ if HAS_GPU:
         F_e = cuda.local.array((3, 3), dtype=float64)
         _matmul3_cuda(F, Fg, F_e)
 
-        # det(F_e); flag inversion and zero residual on failure
+        # det(F_e); inversion handling depends on model:
+        #   0 tallinen — energy undefined at J <= 0, hard abort.
+        #   1 tallinen_invertible — Stomakhin |J|-extension well-defined
+        #     at any J; warn-flag only, except |J|<1e-12 where F^{-1}
+        #     overflows so we still zero and abort.
         J = _det3_cuda(F_e)
-        if J <= 0.0:
-            ok_all[e] = False
-            for ai in range(12):
-                R_all[e, ai] = 0.0
-            return
+        if material_model == 1:
+            if math.fabs(J) < 1e-12:
+                ok_all[e] = False
+                for ai in range(12):
+                    R_all[e, ai] = 0.0
+                return
+            if J <= 0.0:
+                ok_all[e] = False        # warning flag; keep computing
+        else:
+            if J <= 0.0:
+                ok_all[e] = False
+                for ai in range(12):
+                    R_all[e, ai] = 0.0
+                return
 
         # Neo-Hookean PK1: P = c1*F_e + c2*F_e^{-T}
         # c2 uses raw I1 (NOT I1·J^{-2/3}) — see material.py chain-rule note.
         mu  = mu_field[e]
         lam = lam_field[e]
         K   = lam + 2.0 / 3.0 * mu
-        J23 = J ** (-2.0 / 3.0)
         I1  = 0.0
         for i in range(3):
             for j in range(3):
                 I1 += F_e[i, j] * F_e[i, j]
-        c1 = mu * J23
-        c2 = K * (J - 1.0) * J - c1 * I1 / 3.0
+        if material_model == 0:           # tallinen
+            J23 = J ** (-2.0 / 3.0)
+            c1  = mu * J23
+            c2  = K * (J - 1.0) * J - c1 * I1 / 3.0
+        else:                              # tallinen_invertible (1)
+            aJ = math.fabs(J)
+            J_MIN_INV = 0.05
+            if aJ >= J_MIN_INV:
+                f_J     = aJ ** (-2.0 / 3.0)
+                c1      = mu * f_J
+                c2_iso  = -c1 * I1 / 3.0
+            else:
+                # C¹ polynomial: f(J) = (4/3)Jm^{-2/3} − (1/3)Jm^{-8/3}·J²
+                Jm23   = J_MIN_INV ** (-2.0 / 3.0)
+                Jm83   = J_MIN_INV ** (-8.0 / 3.0)
+                f_J    = (4.0 / 3.0) * Jm23 - (1.0 / 3.0) * Jm83 * J * J
+                c1     = mu * f_J
+                c2_iso = -(mu / 3.0) * I1 * Jm83 * J * J
+            c2 = K * (aJ - 1.0) * aJ + c2_iso
 
         F_inv = cuda.local.array((3, 3), dtype=float64)
         _inv3_cuda(F_e, F_inv)
@@ -730,8 +766,11 @@ if HAS_GPU:
         ok_all_t = cp.ones(n_elems, dtype=cp.bool_)
         R_g_t    = cp.zeros(3 * n_nodes, dtype=cp.float64)
 
+        # Warm both material-model paths so neither pays JIT cost at first use.
         residual_tet_gpu[blocks, threads](
-            elems_t, u_mat_t, mu_f, lam_f, dN_t, vols_t, Fginv_t, R_all_t, ok_all_t)
+            elems_t, u_mat_t, mu_f, lam_f, dN_t, vols_t, Fginv_t, 0, R_all_t, ok_all_t)
+        residual_tet_gpu[blocks, threads](
+            elems_t, u_mat_t, mu_f, lam_f, dN_t, vols_t, Fginv_t, 1, R_all_t, ok_all_t)
         scatter_tet_gpu[blocks, threads](R_all_t, dofs_t, R_g_t)
 
         # --- Warm-up pial_contact_kernel: 1 face, 1 pial node, identity allowed ---

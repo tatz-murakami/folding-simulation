@@ -208,6 +208,7 @@ def _explicit_dr_gpu(
     pial_faces=None, contact_allowed=None, contact_ref_side=None,
     contact_mode='sharp', contact_algorithm='hash',
     contact_sided=False,
+    material_model=0,
     fire=False,
     fire_dt_factor=10.0, fire_N_min=5, fire_f_inc=1.1,
     fire_f_dec=0.5, fire_alpha_0=0.1, fire_f_alpha=0.99,
@@ -226,6 +227,11 @@ def _explicit_dr_gpu(
             "Pass device='cpu' to run on CPU instead."
         ) from e
     if elements.shape[1] == 3:
+        if material_model != 0:
+            raise NotImplementedError(
+                f"material_model={material_model} only supported on the 3D "
+                "tet path (`tallinen_invertible` is a 3D extension per "
+                "Tallinen 2016 NPhys SI; 2D CST uses paper-faithful Tallinen).")
         return _explicit_dr_cst_gpu(
             nodes, elements, u, mu_field, lam_field, fixed_dofs,
             dN_all, vols_or_areas, F_g_inv_all,
@@ -248,6 +254,7 @@ def _explicit_dr_gpu(
             contact_mode=contact_mode,
             contact_algorithm=contact_algorithm,
             contact_sided=contact_sided,
+            material_model=material_model,
             fire=fire,
             fire_dt_factor=fire_dt_factor, fire_N_min=fire_N_min, fire_f_inc=fire_f_inc,
             fire_f_dec=fire_f_dec, fire_alpha_0=fire_alpha_0, fire_f_alpha=fire_f_alpha,
@@ -485,6 +492,7 @@ def _explicit_dr_tet_gpu(
     contact_allowed=None, contact_ref_side=None,
     contact_mode='sharp', contact_algorithm='hash',
     contact_sided=False,
+    material_model=0,
     fire=False,
     fire_dt_factor=10.0, fire_N_min=5, fire_f_inc=1.1,
     fire_f_dec=0.5, fire_alpha_0=0.1, fire_f_alpha=0.99,
@@ -621,6 +629,11 @@ def _explicit_dr_tet_gpu(
     res_norm_0 = None
     rel_res    = 1.0
 
+    # Tallinen-invertible warning state — count of last-iter elements
+    # flagged with J<=0, used to rate-limit warning prints. 0 for
+    # tallinen runs (the flag never trips there).
+    _prev_n_inv = 0
+
     # Best-residual state tracking — return the closest-to-equilibrium state
     # on max_iter, not whatever iter happened to be last. Trajectory isn't
     # monotonic (FIRE n_resets cause bumps), so the last iter is often not
@@ -649,14 +662,26 @@ def _explicit_dr_tet_gpu(
             if profile: t0 = time.perf_counter()
             residual_tet_gpu[blocks, threads](
                 _elems_gpu, u_mat_gpu, _mu_gpu, _lam_gpu,
-                _dN_gpu, _vols_gpu, _Fginv_gpu, _R_all_gpu, _ok_gpu)
+                _dN_gpu, _vols_gpu, _Fginv_gpu, int(material_model),
+                _R_all_gpu, _ok_gpu)
             if profile: _tick("kernel_residual", t0)
 
             if not bool(_ok_gpu.all()):
                 n_inv = int((~_ok_gpu).sum())
-                print(f"    DR (GPU tet) rejected at iter {iteration}: "
-                      f"element inversion (det(F_e) <= 0) in {n_inv} element(s)")
-                return cp.asnumpy(u_gpu), False
+                if material_model == 1:
+                    # tallinen_invertible: ok=False is a warning, not an
+                    # abort. Rate-limit prints — only re-print on a change
+                    # in the inverted count or every 500 iterations.
+                    if (iteration % 500 == 0) or (n_inv != _prev_n_inv):
+                        print(f"    Tallinen-inv warning iter {iteration}: "
+                              f"{n_inv} element(s) with J<=0 (continuing)")
+                    _prev_n_inv = n_inv
+                else:
+                    print(f"    DR (GPU tet) rejected at iter {iteration}: "
+                          f"element inversion (det(F_e) <= 0) in {n_inv} element(s)")
+                    return cp.asnumpy(u_gpu), False
+            else:
+                _prev_n_inv = 0
 
             if profile: t0 = time.perf_counter()
             scatter_tet_gpu[blocks, threads](_R_all_gpu, _dofs_gpu, _R_g_gpu)
@@ -812,6 +837,7 @@ def explicit_dr(
     contact_mode: str = 'sharp',
     contact_algorithm: str = 'hash',
     contact_sided: bool = False,
+    material_model='tallinen',
     fire: bool = False,
     fire_dt_factor: float = 10.0,
     fire_N_min: int = 5,
@@ -859,6 +885,10 @@ def explicit_dr(
     """
     is_cst = (elements.shape[1] == 3)
 
+    # Normalise material_model identifier to its int code for the kernel.
+    from .material import material_model_int
+    material_model_code = material_model_int(material_model)
+
     # Dispatch to GPU path early — avoids duplicating the parameter setup below
     if device == 'gpu':
         return _explicit_dr_gpu(
@@ -870,6 +900,7 @@ def explicit_dr(
             contact_ref_side=contact_ref_side,
             contact_mode=contact_mode, contact_algorithm=contact_algorithm,
             contact_sided=contact_sided,
+            material_model=material_model_code,
             fire=fire,
             fire_dt_factor=fire_dt_factor, fire_N_min=fire_N_min, fire_f_inc=fire_f_inc,
             fire_f_dec=fire_f_dec, fire_alpha_0=fire_alpha_0, fire_f_alpha=fire_f_alpha,
@@ -877,6 +908,11 @@ def explicit_dr(
             dr_abs_accept_tol=dr_abs_accept_tol,
             mu_scale=mu_scale,
         )
+    # CPU path uses Numba kernels (kernels.py) which are still Tallinen-only.
+    if material_model_code != 0:
+        raise NotImplementedError(
+            f"material_model={material_model!r} only supported on the GPU "
+            "path. Pass device='gpu' or material_model='tallinen'.")
     dof_per_node = 2 if is_cst else 3
 
     # Physics-derived DR parameters (Tallinen Eqs. 6–7)
@@ -1203,6 +1239,7 @@ class Simulation:
         contact_r_excl: float | None = None,
         contact_algorithm: str = 'hash',
         contact_sided: bool = False,
+        material_model='tallinen',
         g_perturb: float = 0.0,
         g_perturb_seed: int = 0,
         plane_strain_growth: bool = True,
@@ -1236,6 +1273,16 @@ class Simulation:
         if self.contact_sided:
             print("  contact_sided = True — using sided extension "
                   "(deviation from Tallinen 2014)")
+        # Material model. Stored as int code; resolved from str/int.
+        # 'tallinen' is paper-faithful (Tallinen 2014). 'tallinen_invertible'
+        # is the Stomakhin |J|-extension (Tallinen 2016 NPhys SI ref [4])
+        # — opt-in only, GPU-only.
+        from .material import material_model_int, _MODEL_NAME_TO_INT
+        self.material_model = material_model_int(material_model)
+        if self.material_model != 0:
+            _int_to_name = {v: k for k, v in _MODEL_NAME_TO_INT.items()}
+            print(f"  material_model = {_int_to_name[self.material_model]!r} "
+                  "(deviation from Tallinen 2014 default)")
         self.plane_strain_growth = plane_strain_growth
 
         self.is_cst = (elements.shape[1] == 3)
@@ -1362,6 +1409,7 @@ class Simulation:
             contact_r_excl=self.contact_r_excl if self.contact_r_excl is not None else -1.0,
             contact_algorithm=self.contact_algorithm,
             contact_sided=int(self.contact_sided),
+            material_model=int(self.material_model),
             # Precomputed normals (so the loaded sim re-derives dN/vols
             # consistently regardless of how original elem_normals was set)
             normals=self.normals,
@@ -1398,6 +1446,9 @@ class Simulation:
             # Legacy checkpoints predate the optional-pushback flag; default
             # to True so reload matches the behavior they were saved under.
             contact_sided=bool(int(data['contact_sided'])) if 'contact_sided' in data.files else True,
+            # Legacy checkpoints predate the material-model option; default
+            # to 0 (tallinen, paper-faithful).
+            material_model=int(data['material_model']) if 'material_model' in data.files else 0,
             contact_x_boundary=float(data['contact_x_boundary']),
             contact_right_wall=bool(data['contact_right_wall']),
             plane_strain_growth=bool(data['plane_strain_growth']) if 'plane_strain_growth' in data.files else True,
@@ -1544,6 +1595,7 @@ class Simulation:
                             contact_mode=self.contact_mode,
                             contact_algorithm=self.contact_algorithm,
                             contact_sided=self.contact_sided,
+                            material_model=self.material_model,
                             fire=fire,
                             fire_dt_factor=fire_dt_factor, fire_N_min=fire_N_min,
                             fire_f_inc=fire_f_inc, fire_f_dec=fire_f_dec,
