@@ -207,6 +207,7 @@ def _explicit_dr_gpu(
     contact_x_boundary=0.0, contact_right_wall=False,
     pial_faces=None, contact_allowed=None, contact_ref_side=None,
     contact_mode='sharp', contact_algorithm='hash',
+    contact_sided=False,
     fire=False,
     fire_dt_factor=10.0, fire_N_min=5, fire_f_inc=1.1,
     fire_f_dec=0.5, fire_alpha_0=0.1, fire_f_alpha=0.99,
@@ -246,6 +247,7 @@ def _explicit_dr_gpu(
             contact_allowed=contact_allowed, contact_ref_side=contact_ref_side,
             contact_mode=contact_mode,
             contact_algorithm=contact_algorithm,
+            contact_sided=contact_sided,
             fire=fire,
             fire_dt_factor=fire_dt_factor, fire_N_min=fire_N_min, fire_f_inc=fire_f_inc,
             fire_f_dec=fire_f_dec, fire_alpha_0=fire_alpha_0, fire_f_alpha=fire_f_alpha,
@@ -482,6 +484,7 @@ def _explicit_dr_tet_gpu(
     pial_node_idx=None, pial_faces=None,
     contact_allowed=None, contact_ref_side=None,
     contact_mode='sharp', contact_algorithm='hash',
+    contact_sided=False,
     fire=False,
     fire_dt_factor=10.0, fire_N_min=5, fire_f_inc=1.1,
     fire_f_dec=0.5, fire_alpha_0=0.1, fire_f_alpha=0.99,
@@ -553,7 +556,7 @@ def _explicit_dr_tet_gpu(
         pial_node_idx is not None
         and pial_faces is not None
         and contact_allowed is not None
-        and contact_ref_side is not None
+        and (contact_ref_side is not None or not contact_sided)
     )
     if _contact_active:
         from .kernels_gpu import (
@@ -562,12 +565,18 @@ def _explicit_dr_tet_gpu(
         _pial_idx_gpu    = cp.asarray(np.ascontiguousarray(pial_node_idx, dtype=np.int32))
         _pial_faces_gpu  = cp.asarray(np.ascontiguousarray(pial_faces, dtype=np.int32))
         _allowed_gpu     = cp.asarray(np.ascontiguousarray(contact_allowed))
-        _ref_side_gpu    = cp.asarray(np.ascontiguousarray(contact_ref_side, dtype=np.int8))
+        # Sided extension uses the full ref_side mask; symmetric Tallinen
+        # path just needs a length-1 dummy that the kernel won't read.
+        if contact_sided:
+            _ref_side_gpu = cp.asarray(np.ascontiguousarray(contact_ref_side, dtype=np.int8))
+        else:
+            _ref_side_gpu = cp.zeros((1, 1), dtype=cp.int8)
         _nodes_gpu_ref   = cp.asarray(np.ascontiguousarray(nodes))
         _f_contact_gpu   = cp.zeros(n_dof, dtype=cp.float64)
         _h_contact       = float(mesh_spacing) / 3.0  # Tallinen 3D: h = a/3
         _K_a2_contact    = float(K_bulk) * float(mesh_spacing) ** 2
         _mode_int        = 0 if contact_mode == 'sharp' else 1
+        _sided_int       = 1 if contact_sided else 0
         # Brute-force kernel launch config (used by 'brute' fallback)
         _ct_threads      = (16, 16)
         _ct_blocks       = (
@@ -715,13 +724,15 @@ def _explicit_dr_tet_gpu(
                         _nodes_gpu_ref, u_mat_gpu,
                         _origin_x, _origin_y, _origin_z, _inv_c,
                         _n_x, _n_y, _n_z,
-                        _h_contact, _K_a2_contact, _mode_int, _f_contact_gpu,
+                        _h_contact, _K_a2_contact, _mode_int, _sided_int,
+                        _f_contact_gpu,
                     )
                 else:   # 'brute' — all-pairs scan
                     pial_contact_kernel[_ct_blocks, _ct_threads](
                         _pial_idx_gpu, _pial_faces_gpu, _allowed_gpu, _ref_side_gpu,
                         _nodes_gpu_ref, u_mat_gpu,
-                        _h_contact, _K_a2_contact, _mode_int, _f_contact_gpu,
+                        _h_contact, _K_a2_contact, _mode_int, _sided_int,
+                        _f_contact_gpu,
                     )
                 f_gpu += _f_contact_gpu          # in-place; avoids alloc
                 f_gpu[_fixed_gpu] = 0.0
@@ -800,6 +811,7 @@ def explicit_dr(
     contact_ref_side: np.ndarray | None = None,
     contact_mode: str = 'sharp',
     contact_algorithm: str = 'hash',
+    contact_sided: bool = False,
     fire: bool = False,
     fire_dt_factor: float = 10.0,
     fire_N_min: int = 5,
@@ -857,6 +869,7 @@ def explicit_dr(
             pial_faces=pial_faces, contact_allowed=contact_allowed,
             contact_ref_side=contact_ref_side,
             contact_mode=contact_mode, contact_algorithm=contact_algorithm,
+            contact_sided=contact_sided,
             fire=fire,
             fire_dt_factor=fire_dt_factor, fire_N_min=fire_N_min, fire_f_inc=fire_f_inc,
             fire_f_dec=fire_f_dec, fire_alpha_0=fire_alpha_0, fire_f_alpha=fire_f_alpha,
@@ -1012,11 +1025,12 @@ def explicit_dr(
                         pial_node_idx, nodes, u, mesh_spacing, K_bulk,
                         x_boundary=contact_x_boundary, right_wall=contact_right_wall)
                 elif pial_faces is not None and contact_allowed is not None \
-                        and contact_ref_side is not None:
+                        and (contact_ref_side is not None or not contact_sided):
                     f_total += pial_contact_force_3d(
                         pial_node_idx, pial_faces, contact_allowed,
                         contact_ref_side,
-                        nodes, u, mesh_spacing, K_bulk, mode=contact_mode)
+                        nodes, u, mesh_spacing, K_bulk,
+                        mode=contact_mode, sided=contact_sided)
                 if profile: _tick("contact", t0_c)
 
             if fire:
@@ -1188,6 +1202,7 @@ class Simulation:
         contact_mode: str = 'sharp',
         contact_r_excl: float | None = None,
         contact_algorithm: str = 'hash',
+        contact_sided: bool = False,
         g_perturb: float = 0.0,
         g_perturb_seed: int = 0,
         plane_strain_growth: bool = True,
@@ -1211,6 +1226,16 @@ class Simulation:
             raise ValueError(
                 f"contact_algorithm must be 'hash' or 'brute', got {contact_algorithm!r}")
         self.contact_algorithm = contact_algorithm
+        # Self-contact penalty mode.
+        #   False (default): Tallinen 2014 symmetric — penetration =
+        #     h − |d_signed|, force along sign(d_signed)·n̂. Paper-faithful.
+        #   True: sided extension — penetration = h − ref_side·d_signed,
+        #     force along ref_side·n̂. Drives nodes back across faces
+        #     they've crossed (see CLAUDE.md "Known Deviations").
+        self.contact_sided = bool(contact_sided)
+        if self.contact_sided:
+            print("  contact_sided = True — using sided extension "
+                  "(deviation from Tallinen 2014)")
         self.plane_strain_growth = plane_strain_growth
 
         self.is_cst = (elements.shape[1] == 3)
@@ -1254,16 +1279,20 @@ class Simulation:
             n_total   = self.contact_allowed.size
             print(f"  Allowed (node, face) pairs: {n_allowed}/{n_total} "
                   f"({100*n_allowed/n_total:.1f}%)")
-            # Sided contact: reference-frame side per (node, face) pair.
-            # Lets the penalty drive nodes back across faces they've
-            # crossed. See CLAUDE.md "Known Deviations".
-            print(f"  Precomputing sided-contact ref_side mask...")
-            self.contact_ref_side = precompute_ref_side(
-                self.nodes, self.pial_node_idx, self.pial_faces)
-            n_pos = int((self.contact_ref_side > 0).sum())
-            print(f"  ref_side: +1 → {n_pos}/{self.contact_ref_side.size} "
-                  f"({100*n_pos/self.contact_ref_side.size:.1f}%), "
-                  f"−1 → {self.contact_ref_side.size - n_pos}")
+            if self.contact_sided:
+                # Sided contact: reference-frame side per (node, face) pair.
+                # Lets the penalty drive nodes back across faces they've
+                # crossed. See CLAUDE.md "Known Deviations".
+                print(f"  Precomputing sided-contact ref_side mask...")
+                self.contact_ref_side = precompute_ref_side(
+                    self.nodes, self.pial_node_idx, self.pial_faces)
+                n_pos = int((self.contact_ref_side > 0).sum())
+                print(f"  ref_side: +1 → {n_pos}/{self.contact_ref_side.size} "
+                      f"({100*n_pos/self.contact_ref_side.size:.1f}%), "
+                      f"−1 → {self.contact_ref_side.size - n_pos}")
+            else:
+                # Symmetric Tallinen penalty path — no ref_side needed.
+                self.contact_ref_side = None
 
         # g-field shape with optional random perturbation (Tallinen: noise in g field)
         self.g_shape = g_field_shape
@@ -1332,6 +1361,7 @@ class Simulation:
             contact_mode=self.contact_mode,
             contact_r_excl=self.contact_r_excl if self.contact_r_excl is not None else -1.0,
             contact_algorithm=self.contact_algorithm,
+            contact_sided=int(self.contact_sided),
             # Precomputed normals (so the loaded sim re-derives dN/vols
             # consistently regardless of how original elem_normals was set)
             normals=self.normals,
@@ -1365,6 +1395,9 @@ class Simulation:
             contact_mode=str(data['contact_mode']) if 'contact_mode' in data.files else 'sharp',
             contact_r_excl=r_excl_saved if r_excl_saved > 0 else None,
             contact_algorithm=str(data['contact_algorithm']) if 'contact_algorithm' in data.files else 'hash',
+            # Legacy checkpoints predate the optional-pushback flag; default
+            # to True so reload matches the behavior they were saved under.
+            contact_sided=bool(int(data['contact_sided'])) if 'contact_sided' in data.files else True,
             contact_x_boundary=float(data['contact_x_boundary']),
             contact_right_wall=bool(data['contact_right_wall']),
             plane_strain_growth=bool(data['plane_strain_growth']) if 'plane_strain_growth' in data.files else True,
@@ -1510,6 +1543,7 @@ class Simulation:
                             contact_ref_side=self.contact_ref_side,
                             contact_mode=self.contact_mode,
                             contact_algorithm=self.contact_algorithm,
+                            contact_sided=self.contact_sided,
                             fire=fire,
                             fire_dt_factor=fire_dt_factor, fire_N_min=fire_N_min,
                             fire_f_inc=fire_f_inc, fire_f_dec=fire_f_dec,

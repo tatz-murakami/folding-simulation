@@ -337,16 +337,24 @@ if HAS_GPU:
         pial_faces,        # (n_face, 3)          int32
         allowed_pairs,     # (n_pial, n_face)     bool
         ref_side,          # (n_pial, n_face)     int8 — ±1 per pair
+                           # (ignored when sided=0; pass length-1 dummy)
         nodes,             # (n_nodes, 3)         float64  — reference
         u_mat,             # (n_nodes, 3)         float64  — displacement
         h,                 # scalar               float64
         K_a2,              # scalar K · a²        float64
         mode,              # 0 = sharp, 1 = smooth  int32
+        sided,             # 0 = Tallinen symmetric, 1 = sided extension  int32
         f_contact,         # (3·n_nodes,)         float64  — output, pre-zeroed
     ):
         """
         Brute-force GPU node-face contact.  Replicates `pial_contact_force_3d`
         from contact.py one (face, node) pair per thread.
+
+        `sided` selects the penalty form:
+          0  Tallinen 2014 symmetric: penetration = h − |d_signed|,
+             direction sign(d_signed) · n̂. `ref_side` is ignored.
+          1  Sided extension: penetration = h − ref_side · d_signed,
+             direction ref_side · n̂. See CLAUDE.md "Known Deviations".
 
         Numerical parity with the scipy CPU path is exact up to float-add
         reorder (atomic.add is not associative).
@@ -387,17 +395,23 @@ if HAS_GPU:
         nhy = ny * inv_area
         nhz = nz * inv_area
 
-        # ---- Pial node (deformed) and sided-penetration gate ----
+        # ---- Pial node (deformed) and penetration gate ----
         p = pial_node_idx[i_idx]
         px = nodes[p, 0] + u_mat[p, 0]
         py = nodes[p, 1] + u_mat[p, 1]
         pz = nodes[p, 2] + u_mat[p, 2]
         relx = px - v0x;  rely = py - v0y;  relz = pz - v0z
         d_signed = relx * nhx + rely * nhy + relz * nhz
-        # Sided penetration:  positive within h on the correct side AND
-        # anywhere on the wrong side (grows unboundedly with depth).
-        ref_s = float(ref_side[i_idx, f_idx])
-        penetration = h - ref_s * d_signed
+        if sided == 1:
+            # Sided penetration: positive within h on correct side AND
+            # anywhere on the wrong side (grows unboundedly with depth).
+            ref_s = float(ref_side[i_idx, f_idx])
+            penetration = h - ref_s * d_signed
+        else:
+            # Tallinen symmetric: penetration = h − |d_signed|;
+            # direction sign(d_signed) (push away from the face plane).
+            ref_s = 1.0 if d_signed >= 0.0 else -1.0
+            penetration = h - (d_signed if d_signed >= 0.0 else -d_signed)
         if penetration <= 0.0:
             return
 
@@ -504,6 +518,7 @@ if HAS_GPU:
         pial_faces,       # (n_face, 3)          int32
         allowed_pairs,    # (n_pial, n_face)     bool
         ref_side,         # (n_pial, n_face)     int8 — ±1 per pair
+                          # (ignored when sided=0; pass length-1 dummy)
         sort_order,       # (n_pial,)            int64 — cp.argsort output
         cell_starts,      # (n_cells + 1,)       int32 — searchsorted output
         nodes,            # (n_nodes, 3)         float64 — reference
@@ -514,6 +529,7 @@ if HAS_GPU:
         h,                # scalar — Tallinen contact offset
         K_a2,             # scalar — K · a²
         mode,             # 0 = sharp, 1 = smooth
+        sided,            # 0 = Tallinen symmetric, 1 = sided extension
         f_contact,        # (3·n_nodes,)         float64 — output, pre-zeroed
     ):
         """
@@ -617,9 +633,13 @@ if HAS_GPU:
                         rely = py - v0y
                         relz = pz - v0z
                         d_signed = relx * nhx + rely * nhy + relz * nhz
-                        # Sided penetration (see pial_contact_kernel for details).
-                        ref_s = float(ref_side[i_idx, f_idx])
-                        penetration = h - ref_s * d_signed
+                        # See pial_contact_kernel for the two penalty forms.
+                        if sided == 1:
+                            ref_s = float(ref_side[i_idx, f_idx])
+                            penetration = h - ref_s * d_signed
+                        else:
+                            ref_s = 1.0 if d_signed >= 0.0 else -1.0
+                            penetration = h - (d_signed if d_signed >= 0.0 else -d_signed)
                         if penetration <= 0.0:
                             continue
 
@@ -729,7 +749,7 @@ if HAS_GPU:
         f_contact_c = cp.zeros(12, dtype=cp.float64)
         pial_contact_kernel[(1, 1), (16, 16)](
             pial_idx_c, pial_faces_c, allowed_c, ref_side_c,
-            nodes_c, u_mat_c, 1.0, 1.0, 0, f_contact_c,
+            nodes_c, u_mat_c, 1.0, 1.0, 0, 1, f_contact_c,
         )
 
         # --- Warm-up cell_hash_kernel + pial_contact_hash_kernel ---
@@ -745,7 +765,7 @@ if HAS_GPU:
             sort_order_c, cell_starts_c,
             nodes_c, u_mat_c,
             0.0, 0.0, 0.0, 1.0, 2, 2, 2,
-            1.0, 1.0, 0, f_contact_c,
+            1.0, 1.0, 0, 1, f_contact_c,
         )
         cp.cuda.Stream.null.synchronize()
 

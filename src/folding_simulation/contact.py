@@ -224,46 +224,58 @@ def pial_contact_force_3d(
     pial_node_idx: np.ndarray,
     pial_faces: np.ndarray,
     allowed_pairs: np.ndarray,
-    ref_side: np.ndarray,
+    ref_side: np.ndarray | None,
     nodes: np.ndarray,
     u: np.ndarray,
     mesh_spacing: float,
     K_bulk: float,
     mode: str = 'sharp',
+    sided: bool = True,
 ) -> np.ndarray:
     """
-    3D node-face self-contact penalty force — sided extension of Tallinen.
+    3D node-face self-contact penalty force.
 
-    Differs from Tallinen 2014 only in that the penalty is *sided*: for each
-    (pial-node, pial-face) pair we know — from the reference configuration
-    — which side of the face the node should sit on (`ref_side`, ±1).
-    Penetration is measured as
+    Two penalty forms are selectable:
 
-        penetration = max(0, h − ref_side · d_signed)
+    - ``sided=True`` (default): sided extension of Tallinen — for each
+      (pial-node, pial-face) pair the reference-frame side is known
+      (`ref_side`, ±1) and penetration is
+          ``penetration = max(0, h − ref_side · d_signed)``
+      so the force activates within `h` on the correct side AND on the
+      entire wrong side, with magnitude growing as the node moves
+      deeper into the wrong half-space. Force direction is
+      `ref_side · n̂` — toward the reference side. See CLAUDE.md
+      "Known Deviations".
 
-    so the force activates within `h` of the face on the *correct* side
-    (matches Tallinen) AND on the entire wrong side, with magnitude
-    growing as the node moves deeper into the wrong half-space.  The
-    force on the node is always along `ref_side · n̂` — toward the
-    reference side.  See CLAUDE.md "Known Deviations" for rationale.
+    - ``sided=False``: Tallinen 2014 symmetric form —
+          ``penetration = max(0, h − |d_signed|)``
+      with force along `sign(d_signed) · n̂` (push away from the face
+      in whichever direction the node currently sits). No `ref_side`
+      mask required; pass `ref_side=None`.
 
     Parameters
     ----------
     pial_node_idx : (n_pial,)  global pial node indices
     pial_faces    : (n_face,3) face triangles, global node indices
     allowed_pairs : (n_pial, n_face) bool — from precompute_ref_allowed_pairs
-    ref_side      : (n_pial, n_face) int8 — from precompute_ref_side; +1 or −1
+    ref_side      : (n_pial, n_face) int8 — from precompute_ref_side; +1 or −1.
+                    Required when ``sided=True``; ignored (and may be ``None``)
+                    when ``sided=False``.
     nodes         : (n_nodes, 3) reference coordinates
     u             : (3*n_nodes,) displacement vector
     mesh_spacing  : characteristic element size a (sets h = a/3)
     K_bulk        : bulk modulus K
     mode          : 'sharp' (default; Tallinen prefactor 4) or 'smooth'
                     (prefactor 1, gentler)
+    sided         : True (default) for sided extension; False for the
+                    Tallinen 2014 symmetric penalty.
 
     Returns
     -------
     f_contact : (3*n_nodes,) force vector — sparse, nonzero only at pial DOFs
     """
+    if sided and ref_side is None:
+        raise ValueError("pial_contact_force_3d(sided=True) requires ref_side")
     if mode not in ('sharp', 'smooth'):
         raise ValueError(f"Unknown contact mode {mode!r}; expected 'sharp' or 'smooth'.")
 
@@ -308,11 +320,17 @@ def pial_contact_force_3d(
         p_pos = pial_def[cand]                                      # (k, 3)
         rel   = p_pos - v0[f]                                       # (k, 3)
         d_signed = rel @ n_hat[f]                                   # (k,)
-        # Sided penetration: penetration = h - ref_side · d_signed.
-        # Positive whenever the node is within h on the correct side OR
-        # anywhere on the wrong side (and grows unboundedly with depth).
-        ref_s   = ref_side[cand, f].astype(np.float64)              # (k,) ±1
-        penetration = h - ref_s * d_signed                          # (k,)
+        if sided:
+            # Sided penetration: penetration = h - ref_side · d_signed.
+            # Positive whenever the node is within h on the correct side OR
+            # anywhere on the wrong side (and grows unboundedly with depth).
+            ref_s   = ref_side[cand, f].astype(np.float64)          # (k,) ±1
+            penetration = h - ref_s * d_signed                      # (k,)
+        else:
+            # Tallinen symmetric: penetration = h − |d_signed|;
+            # direction sign(d_signed) (pushes away from the face plane).
+            ref_s   = np.where(d_signed >= 0.0, 1.0, -1.0)          # (k,)
+            penetration = h - np.abs(d_signed)                      # (k,)
         in_band = penetration > 0.0
         if not in_band.any():
             continue
