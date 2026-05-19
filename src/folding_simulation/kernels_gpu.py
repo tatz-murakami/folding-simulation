@@ -534,7 +534,12 @@ if HAS_GPU:
         h,                 # scalar               float64
         K_a2,              # scalar K · a²        float64
         mode,              # 0 = sharp, 1 = smooth  int32
-        sided,             # 0 = Tallinen symmetric, 1 = sided extension  int32
+        sided,             # int32 contact mode:
+                           #   0 = off          (Tallinen symmetric)
+                           #   1 = strict       (sided unbounded)
+                           #   2 = soft_ramp    (sided dir, symmetric magnitude)
+                           #   3 = soft_plateau (sided dir, ramp+plateau magnitude)
+                           #   4 = soft_gate    (sided dir, correct-side ramp only)
         f_contact,         # (3·n_nodes,)         float64  — output, pre-zeroed
     ):
         """
@@ -593,14 +598,41 @@ if HAS_GPU:
         pz = nodes[p, 2] + u_mat[p, 2]
         relx = px - v0x;  rely = py - v0y;  relz = pz - v0z
         d_signed = relx * nhx + rely * nhy + relz * nhz
+        # sided mode:
+        #   0 'off'          — Tallinen symmetric: penetration = h − |d|,
+        #                      direction = sign(d_signed) · n̂.
+        #   1 'strict'       — sided unbounded: penetration = h − ref_s·d,
+        #                      direction = ref_s · n̂; wrong-side magnitude
+        #                      grows linearly with crossing depth.
+        #   2 'soft_ramp'    — sided direction, symmetric ramp magnitude:
+        #                      penetration = h − |d| (same as 'off'),
+        #                      direction = ref_s · n̂. Zero past |d|=h.
+        #   3 'soft_plateau' — sided direction; ramp on correct side,
+        #                      constant max on wrong side.
+        #   4 'soft_gate'    — sided direction; ramp on correct side,
+        #                      ZERO on wrong side. Force is discontinuous
+        #                      at d_eff=0 (opt-in trade-off).
         if sided == 1:
-            # Sided penetration: positive within h on correct side AND
-            # anywhere on the wrong side (grows unboundedly with depth).
             ref_s = float(ref_side[i_idx, f_idx])
             penetration = h - ref_s * d_signed
+        elif sided == 2:
+            ref_s = float(ref_side[i_idx, f_idx])
+            penetration = h - (d_signed if d_signed >= 0.0 else -d_signed)
+        elif sided == 3:
+            ref_s = float(ref_side[i_idx, f_idx])
+            d_eff = ref_s * d_signed
+            if d_eff >= 0.0:
+                penetration = h - d_eff   # correct side: triangular ramp
+            else:
+                penetration = h           # wrong side: plateau at max
+        elif sided == 4:
+            ref_s = float(ref_side[i_idx, f_idx])
+            d_eff = ref_s * d_signed
+            if d_eff >= 0.0:
+                penetration = h - d_eff   # correct side: triangular ramp
+            else:
+                penetration = 0.0         # wrong side: no force
         else:
-            # Tallinen symmetric: penetration = h − |d_signed|;
-            # direction sign(d_signed) (push away from the face plane).
             ref_s = 1.0 if d_signed >= 0.0 else -1.0
             penetration = h - (d_signed if d_signed >= 0.0 else -d_signed)
         if penetration <= 0.0:
@@ -824,10 +856,29 @@ if HAS_GPU:
                         rely = py - v0y
                         relz = pz - v0z
                         d_signed = relx * nhx + rely * nhy + relz * nhz
-                        # See pial_contact_kernel for the two penalty forms.
+                        # See pial_contact_kernel for the five modes
+                        # (0=off, 1=strict, 2=soft_ramp, 3=soft_plateau,
+                        #  4=soft_gate).
                         if sided == 1:
                             ref_s = float(ref_side[i_idx, f_idx])
                             penetration = h - ref_s * d_signed
+                        elif sided == 2:
+                            ref_s = float(ref_side[i_idx, f_idx])
+                            penetration = h - (d_signed if d_signed >= 0.0 else -d_signed)
+                        elif sided == 3:
+                            ref_s = float(ref_side[i_idx, f_idx])
+                            d_eff = ref_s * d_signed
+                            if d_eff >= 0.0:
+                                penetration = h - d_eff
+                            else:
+                                penetration = h
+                        elif sided == 4:
+                            ref_s = float(ref_side[i_idx, f_idx])
+                            d_eff = ref_s * d_signed
+                            if d_eff >= 0.0:
+                                penetration = h - d_eff
+                            else:
+                                penetration = 0.0
                         else:
                             ref_s = 1.0 if d_signed >= 0.0 else -1.0
                             penetration = h - (d_signed if d_signed >= 0.0 else -d_signed)

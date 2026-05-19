@@ -41,6 +41,32 @@ MAX_LS_ITER  = 12    # max backtracking halvings per Newton step
 _LEGACY_CONTACT_MODES = {'paper': 'sharp', 'smoothed': 'smooth'}
 
 
+def _decode_contact_sided(value):
+    """Decode `contact_sided` from a stored .npz value.
+
+    Old saves stored an int (0 = off, 1 = strict); new saves store a
+    str ('off' | 'strict' | 'soft_ramp' | 'soft_plateau'). Normalise.
+
+    `np.savez` wraps scalars in 0-d ndarrays; unwrap via `.item()` for
+    string dtypes so the string-equality checks below see real Python
+    strings, not the array's `repr`.
+    """
+    if hasattr(value, 'dtype'):
+        if np.issubdtype(value.dtype, np.integer):
+            return 'strict' if int(value) != 0 else 'off'
+        if value.dtype.kind in ('U', 'S'):
+            value = value.item()
+    s = str(value)
+    if s in ('off', 'strict', 'soft_ramp', 'soft_plateau', 'soft_gate'):
+        return s
+    # Defensive: very old (pre-flag) bool/int values that got cast.
+    if s in ('True', '1'):
+        return 'strict'
+    if s in ('False', '0'):
+        return 'off'
+    raise ValueError(f"Unrecognised contact_sided value in checkpoint: {value!r}")
+
+
 # Fast-interrupt mechanism for DR loops. The default Python signal
 # handling can be delayed by 5–10s+ when CuPy/CUDA kernels are queued
 # (especially in Jupyter). A custom SIGINT handler that just flips a
@@ -600,11 +626,19 @@ def _explicit_dr_tet_gpu(
     # (pial topology, allowed-pairs mask, ref node coords) is transferred
     # once to the GPU; the contact kernel runs each DR iter alongside
     # residual_tet_gpu — no CPU round-trip.
+    # `contact_sided` may arrive as bool (legacy callers) or str
+    # ('off' | 'strict' | 'soft_ramp' | 'soft_plateau'). Normalise.
+    if isinstance(contact_sided, bool):
+        contact_sided = 'strict' if contact_sided else 'off'
+    _SIDED_OPTS = ('off', 'strict', 'soft_ramp', 'soft_plateau', 'soft_gate')
+    if contact_sided not in _SIDED_OPTS:
+        raise ValueError(
+            f"contact_sided must be one of {_SIDED_OPTS}; got {contact_sided!r}")
     _contact_active = (
         pial_node_idx is not None
         and pial_faces is not None
         and contact_allowed is not None
-        and (contact_ref_side is not None or not contact_sided)
+        and (contact_ref_side is not None or contact_sided == 'off')
     )
     if _contact_active:
         from .kernels_gpu import (
@@ -613,9 +647,9 @@ def _explicit_dr_tet_gpu(
         _pial_idx_gpu    = cp.asarray(np.ascontiguousarray(pial_node_idx, dtype=np.int32))
         _pial_faces_gpu  = cp.asarray(np.ascontiguousarray(pial_faces, dtype=np.int32))
         _allowed_gpu     = cp.asarray(np.ascontiguousarray(contact_allowed))
-        # Sided extension uses the full ref_side mask; symmetric Tallinen
-        # path just needs a length-1 dummy that the kernel won't read.
-        if contact_sided:
+        # 'strict' / 'soft' use the full ref_side mask; 'off' (Tallinen
+        # symmetric) just needs a length-1 dummy that the kernel won't read.
+        if contact_sided != 'off':
             _ref_side_gpu = cp.asarray(np.ascontiguousarray(contact_ref_side, dtype=np.int8))
         else:
             _ref_side_gpu = cp.zeros((1, 1), dtype=cp.int8)
@@ -624,7 +658,11 @@ def _explicit_dr_tet_gpu(
         _h_contact       = float(mesh_spacing) / 3.0  # Tallinen 3D: h = a/3
         _K_a2_contact    = float(K_bulk) * float(mesh_spacing) ** 2
         _mode_int        = 0 if contact_mode == 'sharp' else 1
-        _sided_int       = 1 if contact_sided else 0
+        # Kernel int code:
+        #   0 off, 1 strict, 2 soft_ramp, 3 soft_plateau, 4 soft_gate.
+        _sided_int       = {'off': 0, 'strict': 1,
+                            'soft_ramp': 2, 'soft_plateau': 3,
+                            'soft_gate': 4}[contact_sided]
         # Brute-force kernel launch config (used by 'brute' fallback)
         _ct_threads      = (16, 16)
         _ct_blocks       = (
@@ -685,6 +723,27 @@ def _explicit_dr_tet_gpu(
     best_iter   = 0
     best_n_inv  = 0
 
+    def _fallback_to_best(reason: str, iteration: int):
+        """Early-abort fallback: return `best_u_gpu` (not the current
+        possibly-NaN/inverted `u_gpu`), applying the same acceptance
+        test as the `max_iter` exit path. Caller returns the result.
+
+        Reads `best_res_sq`, `best_iter`, `best_u_gpu`, `best_n_inv`
+        and `material_model` from the enclosing function scope.
+        """
+        abs_res       = best_res_sq ** 0.5
+        elastic_scale = (n_dof ** 0.5) * mu_scale * mesh_spacing ** 2
+        abs_res_norm  = (abs_res / elastic_scale
+                         if elastic_scale > 0 else float('inf'))
+        accepted      = abs_res_norm < dr_abs_accept_tol
+        status        = "accepted" if accepted else "rejected (>= abs_accept_tol)"
+        inv_tag       = (f" best_n_inv={best_n_inv}"
+                         if material_model == 1 else "")
+        print(f"    DR (GPU tet) {reason} at iter {iteration} — "
+              f"falling back to best_iter={best_iter} "
+              f"(abs_res_norm={abs_res_norm:.2e}{inv_tag}) [{status}]")
+        return cp.asnumpy(best_u_gpu), accepted
+
     global _dr_interrupted
     _dr_interrupted = False
     _old_sigint = _signal.signal(_signal.SIGINT, _dr_sigint_handler)
@@ -720,9 +779,8 @@ def _explicit_dr_tet_gpu(
                 # we still want Pass 2 to run.
                 if not bool(_ok_gpu.all()) and material_model != 1:
                     n_inv = int((~_ok_gpu).sum())
-                    print(f"    DR (GPU tet) rejected at iter {iteration}: "
-                          f"element inversion (det(F_e) <= 0) in {n_inv} element(s)")
-                    return cp.asnumpy(u_gpu), False
+                    return _fallback_to_best(f"inv ({n_inv}) [BB pass1]",
+                                             iteration)
 
                 if profile: t0 = time.perf_counter()
                 cp.divide(_p_num_gpu, _p_den_safe, out=_p_node_gpu)
@@ -751,9 +809,7 @@ def _explicit_dr_tet_gpu(
                               f"at iter {iteration} (n_inv={n_inv})")
                         _tinv_first_announced = True
                 else:
-                    print(f"    DR (GPU tet) rejected at iter {iteration}: "
-                          f"element inversion (det(F_e) <= 0) in {n_inv} element(s)")
-                    return cp.asnumpy(u_gpu), False
+                    return _fallback_to_best(f"inv ({n_inv})", iteration)
             else:
                 n_inv = 0
 
@@ -772,9 +828,7 @@ def _explicit_dr_tet_gpu(
             if profile: _tick("norm", t0)
 
             if not np.isfinite(res_sq):
-                print(f"    DR (GPU tet) rejected at iter {iteration}: "
-                      f"residual went non-finite (NaN/Inf)")
-                return cp.asnumpy(u_gpu), False
+                return _fallback_to_best("NaN", iteration)
 
             if res_norm_0 is None:
                 res_norm_0 = res_sq if res_sq > 1e-28 else 1.0
@@ -1341,7 +1395,7 @@ class Simulation:
         contact_mode: str = 'sharp',
         contact_r_excl: float | None = None,
         contact_algorithm: str = 'hash',
-        contact_sided: bool = False,
+        contact_sided='off',
         material_model='tallinen',
         volumetric_smoothing: str = 'none',
         g_perturb: float = 0.0,
@@ -1367,16 +1421,32 @@ class Simulation:
             raise ValueError(
                 f"contact_algorithm must be 'hash' or 'brute', got {contact_algorithm!r}")
         self.contact_algorithm = contact_algorithm
-        # Self-contact penalty mode.
-        #   False (default): Tallinen 2014 symmetric — penetration =
+        # Self-contact penalty mode (5 options):
+        #   'off' (default): Tallinen 2014 symmetric — penetration =
         #     h − |d_signed|, force along sign(d_signed)·n̂. Paper-faithful.
-        #   True: sided extension — penetration = h − ref_side·d_signed,
-        #     force along ref_side·n̂. Drives nodes back across faces
-        #     they've crossed (see CLAUDE.md "Known Deviations").
-        self.contact_sided = bool(contact_sided)
-        if self.contact_sided:
-            print("  contact_sided = True — using sided extension "
-                  "(deviation from Tallinen 2014)")
+        #   'strict': sided unbounded — penetration = h − ref_side·d_signed
+        #     (grows on wrong side); direction ref_side·n̂. Strong but
+        #     diverges at high g when ref_side becomes stale.
+        #   'soft_ramp': sided direction, symmetric ramp magnitude.
+        #     penetration = h − |d_signed| (zero past |d|=h); direction
+        #     ref_side·n̂. Bounded, but no wrong-side action beyond h.
+        #   'soft_plateau': sided direction; ramp on correct side,
+        #     constant max on wrong side. Bounded AND restores wrong-side
+        #     nodes at any depth.
+        #   'soft_gate': sided direction; ramp on correct side, ZERO
+        #     on wrong side. Discontinuous at d_eff=0 (opt-in).
+        # Bool aliases: False → 'off', True → 'strict'.
+        _SIDED_OPTS = ('off', 'strict', 'soft_ramp', 'soft_plateau', 'soft_gate')
+        if isinstance(contact_sided, bool):
+            contact_sided = 'strict' if contact_sided else 'off'
+        if contact_sided not in _SIDED_OPTS:
+            raise ValueError(
+                f"contact_sided must be one of {_SIDED_OPTS} (or bool); "
+                f"got {contact_sided!r}")
+        self.contact_sided = contact_sided
+        if self.contact_sided != 'off':
+            print(f"  contact_sided = {self.contact_sided!r} "
+                  "(deviation from Tallinen 2014 symmetric)")
         # Material model. Stored as int code; resolved from str/int.
         # 'tallinen' is paper-faithful (Tallinen 2014). 'tallinen_invertible'
         # is the Stomakhin |J|-extension (Tallinen 2016 NPhys SI ref [4])
@@ -1444,11 +1514,12 @@ class Simulation:
             n_total   = self.contact_allowed.size
             print(f"  Allowed (node, face) pairs: {n_allowed}/{n_total} "
                   f"({100*n_allowed/n_total:.1f}%)")
-            if self.contact_sided:
-                # Sided contact: reference-frame side per (node, face) pair.
-                # Lets the penalty drive nodes back across faces they've
-                # crossed. See CLAUDE.md "Known Deviations".
-                print(f"  Precomputing sided-contact ref_side mask...")
+            if self.contact_sided != 'off':
+                # 'strict' / 'soft': reference-frame side per (node, face)
+                # pair. Lets the penalty drive nodes toward the reference
+                # half-space. See CLAUDE.md "Known Deviations".
+                print(f"  Precomputing ref_side mask for contact_sided="
+                      f"{self.contact_sided!r}...")
                 self.contact_ref_side = precompute_ref_side(
                     self.nodes, self.pial_node_idx, self.pial_faces)
                 n_pos = int((self.contact_ref_side > 0).sum())
@@ -1526,7 +1597,7 @@ class Simulation:
             contact_mode=self.contact_mode,
             contact_r_excl=self.contact_r_excl if self.contact_r_excl is not None else -1.0,
             contact_algorithm=self.contact_algorithm,
-            contact_sided=int(self.contact_sided),
+            contact_sided=str(self.contact_sided),
             material_model=int(self.material_model),
             volumetric_smoothing=self.volumetric_smoothing,
             # Precomputed normals (so the loaded sim re-derives dN/vols
@@ -1564,7 +1635,12 @@ class Simulation:
             contact_algorithm=str(data['contact_algorithm']) if 'contact_algorithm' in data.files else 'hash',
             # Legacy checkpoints predate the optional-pushback flag; default
             # to True so reload matches the behavior they were saved under.
-            contact_sided=bool(int(data['contact_sided'])) if 'contact_sided' in data.files else True,
+            # Legacy: old saves stored an int (0 / 1) → map to str.
+            # Pre-flag saves default to 'strict' so reload matches the
+            # always-sided behaviour they were saved under.
+            contact_sided=(
+                _decode_contact_sided(data['contact_sided'])
+                if 'contact_sided' in data.files else 'strict'),
             # Legacy checkpoints predate the material-model option; default
             # to 0 (tallinen, paper-faithful).
             material_model=int(data['material_model']) if 'material_model' in data.files else 0,

@@ -230,28 +230,35 @@ def pial_contact_force_3d(
     mesh_spacing: float,
     K_bulk: float,
     mode: str = 'sharp',
-    sided: bool = True,
+    sided='off',
 ) -> np.ndarray:
     """
     3D node-face self-contact penalty force.
 
-    Two penalty forms are selectable:
+    Four penalty forms are selectable via ``sided``:
 
-    - ``sided=True`` (default): sided extension of Tallinen — for each
-      (pial-node, pial-face) pair the reference-frame side is known
-      (`ref_side`, ±1) and penetration is
-          ``penetration = max(0, h − ref_side · d_signed)``
-      so the force activates within `h` on the correct side AND on the
-      entire wrong side, with magnitude growing as the node moves
-      deeper into the wrong half-space. Force direction is
-      `ref_side · n̂` — toward the reference side. See CLAUDE.md
-      "Known Deviations".
-
-    - ``sided=False``: Tallinen 2014 symmetric form —
+    - ``'off'``  (== ``False``): Tallinen 2014 symmetric —
           ``penetration = max(0, h − |d_signed|)``
-      with force along `sign(d_signed) · n̂` (push away from the face
-      in whichever direction the node currently sits). No `ref_side`
-      mask required; pass `ref_side=None`.
+      force along ``sign(d_signed) · n̂``. No ``ref_side`` needed.
+    - ``'strict'`` (== ``True``): sided extension — penetration =
+      ``max(0, h − ref_side · d_signed)`` (unbounded on wrong side);
+      direction ``ref_side · n̂``. Requires ``ref_side``.
+    - ``'soft_ramp'``: sided direction, symmetric ramp magnitude —
+      ``penetration = max(0, h − |d_signed|)``; direction
+      ``ref_side · n̂``. Wrong-side nodes past ``|d|=h`` get zero
+      force from this pair.
+    - ``'soft_plateau'``: sided direction with ramp+plateau magnitude
+      — on the correct side ``d_eff = ref_side·d_signed ∈ [0, h]``,
+      ``penetration = h − d_eff``; on the wrong side
+      (``d_eff < 0``), ``penetration = h`` (plateau at max).
+      Wrong-side nodes at any depth get bounded restoring force.
+    - ``'soft_gate'``: sided direction; ramp on correct side, ZERO on
+      wrong side. Force is **discontinuous** at ``d_eff = 0``
+      (jumps from max to 0 across the face plane). Opt-in for
+      isolating "prevent only, never recover" physics.
+
+    Bool aliases are accepted for back-compat: ``False`` → ``'off'``,
+    ``True`` → ``'strict'``.
 
     Parameters
     ----------
@@ -259,23 +266,28 @@ def pial_contact_force_3d(
     pial_faces    : (n_face,3) face triangles, global node indices
     allowed_pairs : (n_pial, n_face) bool — from precompute_ref_allowed_pairs
     ref_side      : (n_pial, n_face) int8 — from precompute_ref_side; +1 or −1.
-                    Required when ``sided=True``; ignored (and may be ``None``)
-                    when ``sided=False``.
+                    Required for ``'strict'`` and ``'soft'``; ignored (and may
+                    be ``None``) for ``'off'``.
     nodes         : (n_nodes, 3) reference coordinates
     u             : (3*n_nodes,) displacement vector
     mesh_spacing  : characteristic element size a (sets h = a/3)
     K_bulk        : bulk modulus K
     mode          : 'sharp' (default; Tallinen prefactor 4) or 'smooth'
                     (prefactor 1, gentler)
-    sided         : True (default) for sided extension; False for the
-                    Tallinen 2014 symmetric penalty.
+    sided         : 'off' (default) | 'strict' | 'soft' (str), or bool.
 
     Returns
     -------
     f_contact : (3*n_nodes,) force vector — sparse, nonzero only at pial DOFs
     """
-    if sided and ref_side is None:
-        raise ValueError("pial_contact_force_3d(sided=True) requires ref_side")
+    if isinstance(sided, bool):
+        sided = 'strict' if sided else 'off'
+    _SIDED_OPTS = ('off', 'strict', 'soft_ramp', 'soft_plateau', 'soft_gate')
+    if sided not in _SIDED_OPTS:
+        raise ValueError(
+            f"sided must be one of {_SIDED_OPTS} (or bool); got {sided!r}")
+    if sided != 'off' and ref_side is None:
+        raise ValueError(f"pial_contact_force_3d(sided={sided!r}) requires ref_side")
     if mode not in ('sharp', 'smooth'):
         raise ValueError(f"Unknown contact mode {mode!r}; expected 'sharp' or 'smooth'.")
 
@@ -320,12 +332,30 @@ def pial_contact_force_3d(
         p_pos = pial_def[cand]                                      # (k, 3)
         rel   = p_pos - v0[f]                                       # (k, 3)
         d_signed = rel @ n_hat[f]                                   # (k,)
-        if sided:
-            # Sided penetration: penetration = h - ref_side · d_signed.
-            # Positive whenever the node is within h on the correct side OR
-            # anywhere on the wrong side (and grows unboundedly with depth).
+        if sided == 'strict':
+            # Sided unbounded: penetration = h - ref_side · d_signed.
+            # Positive within h on correct side OR anywhere on the wrong
+            # side (grows unboundedly with crossing depth).
             ref_s   = ref_side[cand, f].astype(np.float64)          # (k,) ±1
             penetration = h - ref_s * d_signed                      # (k,)
+        elif sided == 'soft_ramp':
+            # Sided direction, ramp magnitude: penetration = h − |d|
+            # (same magnitude as 'off'); direction ref_side · n̂.
+            ref_s   = ref_side[cand, f].astype(np.float64)          # (k,) ±1
+            penetration = h - np.abs(d_signed)                      # (k,)
+        elif sided == 'soft_plateau':
+            # Sided direction; ramp on correct side, plateau at max on
+            # wrong side. d_eff = ref·d; correct→penetration = h−d_eff,
+            # wrong→penetration = h.
+            ref_s   = ref_side[cand, f].astype(np.float64)          # (k,) ±1
+            d_eff   = ref_s * d_signed                              # (k,)
+            penetration = np.where(d_eff >= 0.0, h - d_eff, h)      # (k,)
+        elif sided == 'soft_gate':
+            # Sided direction; ramp on correct side, ZERO on wrong side.
+            # Discontinuous magnitude at d_eff = 0 (opt-in trade-off).
+            ref_s   = ref_side[cand, f].astype(np.float64)          # (k,) ±1
+            d_eff   = ref_s * d_signed                              # (k,)
+            penetration = np.where(d_eff >= 0.0, h - d_eff, 0.0)    # (k,)
         else:
             # Tallinen symmetric: penetration = h − |d_signed|;
             # direction sign(d_signed) (pushes away from the face plane).
