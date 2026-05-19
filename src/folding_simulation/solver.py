@@ -209,6 +209,7 @@ def _explicit_dr_gpu(
     contact_mode='sharp', contact_algorithm='hash',
     contact_sided=False,
     material_model=0,
+    vol_mode=0,
     fire=False,
     fire_dt_factor=10.0, fire_N_min=5, fire_f_inc=1.1,
     fire_f_dec=0.5, fire_alpha_0=0.1, fire_f_alpha=0.99,
@@ -232,6 +233,11 @@ def _explicit_dr_gpu(
                 f"material_model={material_model} only supported on the 3D "
                 "tet path (`tallinen_invertible` is a 3D extension per "
                 "Tallinen 2016 NPhys SI; 2D CST uses paper-faithful Tallinen).")
+        if vol_mode != 0:
+            raise NotImplementedError(
+                f"vol_mode={vol_mode} (Bonet–Burton) only supported on the 3D "
+                "tet path. 2D CST is unaffected by the volumetric locking "
+                "that BB targets.")
         return _explicit_dr_cst_gpu(
             nodes, elements, u, mu_field, lam_field, fixed_dofs,
             dN_all, vols_or_areas, F_g_inv_all,
@@ -255,6 +261,7 @@ def _explicit_dr_gpu(
             contact_algorithm=contact_algorithm,
             contact_sided=contact_sided,
             material_model=material_model,
+            vol_mode=vol_mode,
             fire=fire,
             fire_dt_factor=fire_dt_factor, fire_N_min=fire_N_min, fire_f_inc=fire_f_inc,
             fire_f_dec=fire_f_dec, fire_alpha_0=fire_alpha_0, fire_f_alpha=fire_f_alpha,
@@ -493,6 +500,7 @@ def _explicit_dr_tet_gpu(
     contact_mode='sharp', contact_algorithm='hash',
     contact_sided=False,
     material_model=0,
+    vol_mode=0,
     fire=False,
     fire_dt_factor=10.0, fire_N_min=5, fire_f_inc=1.1,
     fire_f_dec=0.5, fire_alpha_0=0.1, fire_f_alpha=0.99,
@@ -555,6 +563,38 @@ def _explicit_dr_tet_gpu(
     u_mat_gpu  = u_gpu.reshape(n_nodes, 3)        # persistent view
 
     _pf_gpu = cp.asarray(point_force) if point_force is not None else None
+
+    # Bonet–Burton (vol_mode == 1) buffers.
+    #   p_num   — atomic accumulator for Σ p_e·V_ref, zeroed each iter.
+    #   p_den   — Σ V_ref over node star, mesh-only constant.
+    #   J_cache — per-element J from Pass 1, reused by Pass 2.
+    # Allocated even when vol_mode == 0 so kernel call sites can pass
+    # dummies without branching; the dummy form is length-1.
+    if vol_mode == 1:
+        from .kernels_gpu import nodal_pressure_tet_gpu
+        _p_num_gpu     = cp.zeros(n_nodes, dtype=cp.float64)
+        _p_node_gpu    = cp.zeros(n_nodes, dtype=cp.float64)
+        _J_cache_gpu   = cp.zeros(n_elems, dtype=cp.float64)
+        # p_den is a function of the mesh alone — compute once, reuse.
+        # For each element e, add vols_ref[e] to each of its 4 nodes.
+        # Vectorised via cp.add.at (atomic on CPU; for GPU we do it via
+        # cp.bincount which is the scatter-add idiom CuPy supports).
+        _p_den_host = np.zeros(n_nodes, dtype=np.float64)
+        elems_h     = np.ascontiguousarray(elements, dtype=np.int64)
+        vols_h      = np.ascontiguousarray(vols, dtype=np.float64)
+        for a in range(4):
+            np.add.at(_p_den_host, elems_h[:, a], vols_h)
+        if (_p_den_host <= 0.0).any():
+            n_orphan = int((_p_den_host <= 0.0).sum())
+            print(f"    Bonet–Burton WARNING: {n_orphan} orphan node(s) "
+                  "(p_den = 0); their p_node will be forced to 0.")
+        _p_den_gpu  = cp.asarray(_p_den_host)
+        # Avoid division-by-zero at orphan nodes (in practice n_orphan=0).
+        _p_den_safe = cp.where(_p_den_gpu > 0.0, _p_den_gpu, 1.0)
+    else:
+        _p_num_gpu   = cp.zeros(1, dtype=cp.float64)   # dummy
+        _p_node_gpu  = cp.zeros(1, dtype=cp.float64)   # dummy
+        _J_cache_gpu = cp.zeros(1, dtype=cp.float64)   # dummy
 
     # 3D pial self-contact — GPU-native (Tallinen p. 12671).  Reference data
     # (pial topology, allowed-pairs mask, ref node coords) is transferred
@@ -629,18 +669,21 @@ def _explicit_dr_tet_gpu(
     res_norm_0 = None
     rel_res    = 1.0
 
-    # Tallinen-invertible warning state — count of last-iter elements
-    # flagged with J<=0, used to rate-limit warning prints. 0 for
-    # tallinen runs (the flag never trips there).
-    _prev_n_inv = 0
+    # Tallinen-invertible: track whether we've already printed the
+    # first-inversion line this DR call (single line per invocation,
+    # not per iteration). False until the first iter with n_inv > 0.
+    _tinv_first_announced = False
 
     # Best-residual state tracking — return the closest-to-equilibrium state
     # on max_iter, not whatever iter happened to be last. Trajectory isn't
     # monotonic (FIRE n_resets cause bumps), so the last iter is often not
-    # the best.
+    # the best. `best_n_inv` records the inverted-element count at the
+    # kept snapshot — tells you whether the state being advanced is
+    # clean (0) or carrying transient inversions.
     best_res_sq = float('inf')
     best_u_gpu  = u_gpu.copy()
     best_iter   = 0
+    best_n_inv  = 0
 
     global _dr_interrupted
     _dr_interrupted = False
@@ -659,29 +702,60 @@ def _explicit_dr_tet_gpu(
             _ok_gpu[:]  = True
             if profile: _tick("zero_buffers", t0)
 
+            # Bonet–Burton Pass 1 + reduction (only when vol_mode == 1).
+            # Pass 1 fills J_cache and atomic-scatters p_e·V_ref to p_num.
+            # Reduction: p_node = p_num / p_den.
+            if vol_mode == 1:
+                if profile: t0 = time.perf_counter()
+                _p_num_gpu[:] = 0.0
+                nodal_pressure_tet_gpu[blocks, threads](
+                    _elems_gpu, u_mat_gpu, _mu_gpu, _lam_gpu,
+                    _dN_gpu, _vols_gpu, _Fginv_gpu, int(material_model),
+                    _J_cache_gpu, _p_num_gpu, _ok_gpu)
+                if profile: _tick("bb_pass1", t0)
+
+                # Gate Pass 2 on the same inversion-handling logic Pass 1
+                # uses — for tallinen, even one J ≤ 0 means reject the
+                # step; for tallinen_invertible the warning fires but
+                # we still want Pass 2 to run.
+                if not bool(_ok_gpu.all()) and material_model != 1:
+                    n_inv = int((~_ok_gpu).sum())
+                    print(f"    DR (GPU tet) rejected at iter {iteration}: "
+                          f"element inversion (det(F_e) <= 0) in {n_inv} element(s)")
+                    return cp.asnumpy(u_gpu), False
+
+                if profile: t0 = time.perf_counter()
+                cp.divide(_p_num_gpu, _p_den_safe, out=_p_node_gpu)
+                if profile: _tick("bb_reduce", t0)
+
             if profile: t0 = time.perf_counter()
             residual_tet_gpu[blocks, threads](
                 _elems_gpu, u_mat_gpu, _mu_gpu, _lam_gpu,
                 _dN_gpu, _vols_gpu, _Fginv_gpu, int(material_model),
+                int(vol_mode), _p_node_gpu, _J_cache_gpu,
                 _R_all_gpu, _ok_gpu)
             if profile: _tick("kernel_residual", t0)
 
+            # Inversion count this iter (0 when all elements are healthy).
+            # Always computed so it can be recorded into `best_n_inv` if
+            # this iter wins the best-residual check below.
             if not bool(_ok_gpu.all()):
                 n_inv = int((~_ok_gpu).sum())
                 if material_model == 1:
                     # tallinen_invertible: ok=False is a warning, not an
-                    # abort. Rate-limit prints — only re-print on a change
-                    # in the inverted count or every 500 iterations.
-                    if (iteration % 500 == 0) or (n_inv != _prev_n_inv):
-                        print(f"    Tallinen-inv warning iter {iteration}: "
-                              f"{n_inv} element(s) with J<=0 (continuing)")
-                    _prev_n_inv = n_inv
+                    # abort. Print one line per DR call on first appearance;
+                    # the meaningful count (at the kept iter) is reported
+                    # in the end-of-loop summary as `best_n_inv`.
+                    if not _tinv_first_announced:
+                        print(f"    Tallinen-inv: first J<=0 element appears "
+                              f"at iter {iteration} (n_inv={n_inv})")
+                        _tinv_first_announced = True
                 else:
                     print(f"    DR (GPU tet) rejected at iter {iteration}: "
                           f"element inversion (det(F_e) <= 0) in {n_inv} element(s)")
                     return cp.asnumpy(u_gpu), False
             else:
-                _prev_n_inv = 0
+                n_inv = 0
 
             if profile: t0 = time.perf_counter()
             scatter_tet_gpu[blocks, threads](_R_all_gpu, _dofs_gpu, _R_g_gpu)
@@ -711,12 +785,14 @@ def _explicit_dr_tet_gpu(
                 best_res_sq = res_sq
                 cp.copyto(best_u_gpu, u_gpu)
                 best_iter   = iteration
+                best_n_inv  = n_inv
 
             if rel_res < tol * tol:
                 if iteration > 0:
                     tag = f" FIRE n_resets={fire_n_resets}" if fire else ""
+                    inv_tag = f" n_inv={n_inv}" if material_model == 1 else ""
                     print(f"    DR (GPU tet) converged in {iteration} iters "
-                          f"(rel_res={rel_res**0.5:.2e}{tag})")
+                          f"(rel_res={rel_res**0.5:.2e}{tag}{inv_tag})")
                 return cp.asnumpy(u_gpu), True
 
             # Velocity + position update
@@ -803,9 +879,12 @@ def _explicit_dr_tet_gpu(
         abs_res_norm   = abs_res / elastic_scale if elastic_scale > 0 else float('inf')
         accepted       = abs_res_norm < dr_abs_accept_tol
         status         = "accepted" if accepted else "rejected (>= abs_accept_tol)"
+        # Only annotate `best_n_inv` for tallinen_invertible runs — it's
+        # always 0 under tallinen and would be noise.
+        inv_tag = f" best_n_inv={best_n_inv}" if material_model == 1 else ""
         print(f"    WARNING: DR (GPU tet) max_iter={max_iter} reached "
               f"(rel_res={best_rel_res**0.5:.2e} abs_res_norm={abs_res_norm:.2e} "
-              f"best_iter={best_iter}{tag}) [{status}]")
+              f"best_iter={best_iter}{tag}{inv_tag}) [{status}]")
         return cp.asnumpy(best_u_gpu), accepted
     finally:
         _signal.signal(_signal.SIGINT, _old_sigint)
@@ -838,6 +917,7 @@ def explicit_dr(
     contact_algorithm: str = 'hash',
     contact_sided: bool = False,
     material_model='tallinen',
+    volumetric_smoothing: str = 'none',
     fire: bool = False,
     fire_dt_factor: float = 10.0,
     fire_N_min: int = 5,
@@ -889,6 +969,22 @@ def explicit_dr(
     from .material import material_model_int
     material_model_code = material_model_int(material_model)
 
+    # Normalise volumetric_smoothing identifier to an int code:
+    #   'none'         → 0  (per-element pressure, default)
+    #   'bonet_burton' → 1  (BB-1998 averaged nodal pressure)
+    _vol_map = {'none': 0, 'bonet_burton': 1}
+    if isinstance(volumetric_smoothing, (int, np.integer)):
+        vol_mode_code = int(volumetric_smoothing)
+        if vol_mode_code not in (0, 1):
+            raise ValueError(f"Unknown vol_mode code: {vol_mode_code}")
+    else:
+        key = str(volumetric_smoothing).lower()
+        if key not in _vol_map:
+            raise ValueError(
+                f"Unknown volumetric_smoothing {volumetric_smoothing!r}; "
+                f"expected one of {sorted(_vol_map)}.")
+        vol_mode_code = _vol_map[key]
+
     # Dispatch to GPU path early — avoids duplicating the parameter setup below
     if device == 'gpu':
         return _explicit_dr_gpu(
@@ -901,6 +997,7 @@ def explicit_dr(
             contact_mode=contact_mode, contact_algorithm=contact_algorithm,
             contact_sided=contact_sided,
             material_model=material_model_code,
+            vol_mode=vol_mode_code,
             fire=fire,
             fire_dt_factor=fire_dt_factor, fire_N_min=fire_N_min, fire_f_inc=fire_f_inc,
             fire_f_dec=fire_f_dec, fire_alpha_0=fire_alpha_0, fire_f_alpha=fire_f_alpha,
@@ -908,11 +1005,17 @@ def explicit_dr(
             dr_abs_accept_tol=dr_abs_accept_tol,
             mu_scale=mu_scale,
         )
-    # CPU path uses Numba kernels (kernels.py) which are still Tallinen-only.
+    # CPU path uses Numba kernels (kernels.py) which are still Tallinen-only
+    # and have no Bonet–Burton support.
     if material_model_code != 0:
         raise NotImplementedError(
             f"material_model={material_model!r} only supported on the GPU "
             "path. Pass device='gpu' or material_model='tallinen'.")
+    if vol_mode_code != 0:
+        raise NotImplementedError(
+            f"volumetric_smoothing={volumetric_smoothing!r} only supported "
+            "on the GPU tet path. Pass device='gpu' or "
+            "volumetric_smoothing='none'.")
     dof_per_node = 2 if is_cst else 3
 
     # Physics-derived DR parameters (Tallinen Eqs. 6–7)
@@ -1240,6 +1343,7 @@ class Simulation:
         contact_algorithm: str = 'hash',
         contact_sided: bool = False,
         material_model='tallinen',
+        volumetric_smoothing: str = 'none',
         g_perturb: float = 0.0,
         g_perturb_seed: int = 0,
         plane_strain_growth: bool = True,
@@ -1283,6 +1387,20 @@ class Simulation:
             _int_to_name = {v: k for k, v in _MODEL_NAME_TO_INT.items()}
             print(f"  material_model = {_int_to_name[self.material_model]!r} "
                   "(deviation from Tallinen 2014 default)")
+        # Volumetric smoothing — 'none' or 'bonet_burton'. Stored as the
+        # string so save/load round-trips a human-readable value.
+        # 'bonet_burton' = Bonet–Burton 1998 averaged nodal pressure
+        # (Tallinen 2016 NPhys SI ref [5]). GPU-tet only.
+        _vol_allowed = ('none', 'bonet_burton')
+        vs = str(volumetric_smoothing).lower()
+        if vs not in _vol_allowed:
+            raise ValueError(
+                f"volumetric_smoothing must be one of {_vol_allowed}; "
+                f"got {volumetric_smoothing!r}")
+        self.volumetric_smoothing = vs
+        if vs != 'none':
+            print(f"  volumetric_smoothing = {vs!r} (Tallinen 2016 NPhys "
+                  "SI ref [5])")
         self.plane_strain_growth = plane_strain_growth
 
         self.is_cst = (elements.shape[1] == 3)
@@ -1410,6 +1528,7 @@ class Simulation:
             contact_algorithm=self.contact_algorithm,
             contact_sided=int(self.contact_sided),
             material_model=int(self.material_model),
+            volumetric_smoothing=self.volumetric_smoothing,
             # Precomputed normals (so the loaded sim re-derives dN/vols
             # consistently regardless of how original elem_normals was set)
             normals=self.normals,
@@ -1449,6 +1568,9 @@ class Simulation:
             # Legacy checkpoints predate the material-model option; default
             # to 0 (tallinen, paper-faithful).
             material_model=int(data['material_model']) if 'material_model' in data.files else 0,
+            # Legacy checkpoints predate volumetric smoothing; default 'none'.
+            volumetric_smoothing=(str(data['volumetric_smoothing'])
+                                  if 'volumetric_smoothing' in data.files else 'none'),
             contact_x_boundary=float(data['contact_x_boundary']),
             contact_right_wall=bool(data['contact_right_wall']),
             plane_strain_growth=bool(data['plane_strain_growth']) if 'plane_strain_growth' in data.files else True,
@@ -1596,6 +1718,7 @@ class Simulation:
                             contact_algorithm=self.contact_algorithm,
                             contact_sided=self.contact_sided,
                             material_model=self.material_model,
+                            volumetric_smoothing=self.volumetric_smoothing,
                             fire=fire,
                             fire_dt_factor=fire_dt_factor, fire_N_min=fire_N_min,
                             fire_f_inc=fire_f_inc, fire_f_dec=fire_f_dec,

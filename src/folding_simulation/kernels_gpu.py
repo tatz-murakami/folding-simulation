@@ -218,6 +218,7 @@ if HAS_GPU:
         mu_field, lam_field,
         dN_all, vols, F_g_inv_all,
         material_model,
+        vol_mode, p_node, J_e_cache,
         R_all, ok_all,
     ):
         """
@@ -240,6 +241,15 @@ if HAS_GPU:
                          on tallinen_invertible, J <= 0 still sets
                          ok_all=False (warning flag) but the row is
                          filled with the |J|-extension stress.
+        vol_mode       : int — 0 per-element volumetric pressure (default),
+                         1 Bonet–Burton averaged nodal pressure. When 1,
+                         `p_node` and `J_e_cache` must have been filled by
+                         `nodal_pressure_tet_gpu` + CuPy reduction before
+                         this kernel is launched.
+        p_node         : (n_nodes,) float64 — averaged nodal pressure.
+                         Unused when vol_mode == 0; pass a length-1 dummy.
+        J_e_cache      : (n_elems,) float64 — cached J_e from Pass 1.
+                         Unused when vol_mode == 0; pass a length-1 dummy.
         R_all          : (n_elems, 12)  — output, pre-zeroed by caller
         ok_all         : (n_elems,) bool — output, pre-set to True by caller
         """
@@ -305,9 +315,22 @@ if HAS_GPU:
             for j in range(3):
                 I1 += F_e[i, j] * F_e[i, j]
         if material_model == 0:           # tallinen
-            J23 = J ** (-2.0 / 3.0)
-            c1  = mu * J23
-            c2  = K * (J - 1.0) * J - c1 * I1 / 3.0
+            J23     = J ** (-2.0 / 3.0)
+            c1      = mu * J23
+            c2_iso  = -c1 * I1 / 3.0
+            # Per-element vs Bonet–Burton smoothed volumetric pressure.
+            # Per-element: c2_vol = K(J−1)·J.
+            # BB:          c2_vol = p_smooth · J, with p_smooth the
+            # 4-node average of `p_node` (filled by Pass 1).
+            if vol_mode == 0:
+                c2_vol = K * (J - 1.0) * J
+            else:
+                p_smooth = 0.25 * (p_node[elements[e, 0]]
+                                 + p_node[elements[e, 1]]
+                                 + p_node[elements[e, 2]]
+                                 + p_node[elements[e, 3]])
+                c2_vol = p_smooth * J_e_cache[e]
+            c2 = c2_iso + c2_vol
         else:                              # tallinen_invertible (1)
             aJ = math.fabs(J)
             J_MIN_INV = 0.05
@@ -322,7 +345,19 @@ if HAS_GPU:
                 f_J    = (4.0 / 3.0) * Jm23 - (1.0 / 3.0) * Jm83 * J * J
                 c1     = mu * f_J
                 c2_iso = -(mu / 3.0) * I1 * Jm83 * J * J
-            c2 = K * (aJ - 1.0) * aJ + c2_iso
+            # Per-element volumetric for invertible: c2_vol = K(|J|−1)·|J|
+            # (equivalently p_e·J with p_e = K(|J|−1)·sign(J), since
+            # sign(J)·J = |J|). BB averages the *signed* p_e and uses
+            # the same kinematic factor J: c2_vol_bb = p_smooth · J.
+            if vol_mode == 0:
+                c2_vol = K * (aJ - 1.0) * aJ
+            else:
+                p_smooth = 0.25 * (p_node[elements[e, 0]]
+                                 + p_node[elements[e, 1]]
+                                 + p_node[elements[e, 2]]
+                                 + p_node[elements[e, 3]])
+                c2_vol = p_smooth * J_e_cache[e]
+            c2 = c2_iso + c2_vol
 
         F_inv = cuda.local.array((3, 3), dtype=float64)
         _inv3_cuda(F_e, F_inv)
@@ -360,6 +395,126 @@ if HAS_GPU:
             return
         for i in range(12):
             cuda.atomic.add(R_global, dofs_all[e, i], R_all[e, i])
+
+
+    # -----------------------------------------------------------------------
+    # CUDA kernel — Bonet–Burton averaged nodal pressure (Pass 1)
+    # 1 thread per element. Computes J_e and the element pressure p_e,
+    # caches J_e for Pass 2, and atomic-scatters p_e·V_ref to each of the
+    # 4 nodes' `p_num` bin. The denominator p_den (sum of V_ref over the
+    # node star) is mesh-only — caller computes it once on the host.
+    # -----------------------------------------------------------------------
+
+    @cuda.jit
+    def nodal_pressure_tet_gpu(
+        elements, u_mat,
+        mu_field, lam_field,
+        dN_all, vols_ref, F_g_inv_all,
+        material_model,
+        J_e_cache, p_num, ok_all,
+    ):
+        """
+        Pass-1 of Bonet–Burton smoothing for the 3D tet path.
+
+        For each element:
+          1. Compute F_e and J = det F_e (same as residual_tet_gpu).
+          2. Cache J into J_e_cache so Pass 2 reuses bit-exact value.
+          3. Guard inversion exactly as Pass 2 would:
+               - tallinen (model=0): J ≤ 0 sets ok_all=False and skips
+                 the scatter; caller aborts the step.
+               - tallinen_invertible (model=1): |J| < 1e-12 is treated
+                 the same; J ≤ 0 (but |J| ≥ 1e-12) sets ok_all=False
+                 as a warning, scatter still happens with the signed
+                 invertible pressure.
+          4. Compute the element pressure:
+               - tallinen:            p_e = K(J − 1).
+               - tallinen_invertible: p_e = K(|J| − 1)·sign(J).
+          5. Atomic-scatter `p_e · V_ref_e` to each of the 4 nodes'
+             `p_num` bin. The denominator (sum of V_ref) is mesh-only
+             and pre-computed on the host.
+
+        Parameters (all device arrays)
+        ----------
+        elements       : (n_elems, 4)   int32
+        u_mat          : (n_nodes, 3)   float64
+        mu_field       : (n_elems,)     float64 — unused (kept for symmetry
+                          with residual_tet_gpu's signature)
+        lam_field      : (n_elems,)     float64 — K_e = lam + 2μ/3
+        dN_all         : (n_elems, 4, 3) float64
+        vols_ref       : (n_elems,)     float64 — reference (BB 1998 weighting)
+        F_g_inv_all    : (n_elems, 3, 3) float64
+        material_model : int — 0 tallinen, 1 tallinen_invertible
+        J_e_cache      : (n_elems,)     float64 — OUTPUT, J_e per element
+        p_num          : (n_nodes,)     float64 — accumulator, pre-zeroed
+        ok_all         : (n_elems,)     bool   — OUTPUT, pre-set to True
+        """
+        e = cuda.grid(1)
+        if e >= elements.shape[0]:
+            return
+
+        # Gather nodal displacements (4 nodes × 3 components)
+        u_e = cuda.local.array((4, 3), dtype=float64)
+        for a in range(4):
+            nd = elements[e, a]
+            u_e[a, 0] = u_mat[nd, 0]
+            u_e[a, 1] = u_mat[nd, 1]
+            u_e[a, 2] = u_mat[nd, 2]
+
+        # F = I + u_e^T @ dN  (matches residual_tet_gpu)
+        F = cuda.local.array((3, 3), dtype=float64)
+        for i in range(3):
+            for j in range(3):
+                F[i, j] = 1.0 if i == j else 0.0
+        for a in range(4):
+            for i in range(3):
+                for j in range(3):
+                    F[i, j] += u_e[a, i] * dN_all[e, a, j]
+
+        # F_e = F @ F_g_inv
+        Fg = cuda.local.array((3, 3), dtype=float64)
+        for i in range(3):
+            for j in range(3):
+                Fg[i, j] = F_g_inv_all[e, i, j]
+        F_e = cuda.local.array((3, 3), dtype=float64)
+        _matmul3_cuda(F, Fg, F_e)
+
+        J = _det3_cuda(F_e)
+        J_e_cache[e] = J
+
+        # Inversion guard — mirror residual_tet_gpu's logic so the BB
+        # path agrees on which elements abort vs warn.
+        if material_model == 1:
+            if math.fabs(J) < 1e-12:
+                ok_all[e] = False
+                return  # no scatter
+            if J <= 0.0:
+                ok_all[e] = False  # warning only; scatter still happens
+        else:
+            if J <= 0.0:
+                ok_all[e] = False
+                return  # no scatter; caller will reject the step
+
+        # Element pressure for the volumetric energy gradient:
+        #   tallinen:            p_e = K(J − 1).
+        #   tallinen_invertible: p_e = K(|J| − 1)·sign(J).
+        # In both, the volumetric PK1 term is `p_e · J · F^{-T}` (since
+        # sign(J)·J = |J|), so Pass 2 uses `p_smooth · J_e_cache`.
+        lam = lam_field[e]
+        mu  = mu_field[e]
+        K   = lam + 2.0 / 3.0 * mu
+        if material_model == 0:
+            p_e = K * (J - 1.0)
+        else:
+            aJ    = math.fabs(J)
+            sgnJ  = 1.0 if J >= 0.0 else -1.0
+            p_e   = K * (aJ - 1.0) * sgnJ
+
+        w = vols_ref[e]  # BB 1998: reference-volume weighting
+        contrib = p_e * w
+        cuda.atomic.add(p_num, elements[e, 0], contrib)
+        cuda.atomic.add(p_num, elements[e, 1], contrib)
+        cuda.atomic.add(p_num, elements[e, 2], contrib)
+        cuda.atomic.add(p_num, elements[e, 3], contrib)
 
 
     # -----------------------------------------------------------------------
@@ -766,12 +921,35 @@ if HAS_GPU:
         ok_all_t = cp.ones(n_elems, dtype=cp.bool_)
         R_g_t    = cp.zeros(3 * n_nodes, dtype=cp.float64)
 
-        # Warm both material-model paths so neither pays JIT cost at first use.
+        # Warm both material-model paths AND both vol_mode paths so
+        # neither pays JIT cost at first use. Dummy BB buffers for the
+        # vol_mode == 0 launches; real (length n_nodes / n_elems) buffers
+        # for the BB pass-1 + pass-2 warm-up.
+        p_node_d   = cp.zeros(1, dtype=cp.float64)
+        J_cache_d  = cp.zeros(1, dtype=cp.float64)
+        # vol_mode = 0 (default), tallinen
         residual_tet_gpu[blocks, threads](
-            elems_t, u_mat_t, mu_f, lam_f, dN_t, vols_t, Fginv_t, 0, R_all_t, ok_all_t)
+            elems_t, u_mat_t, mu_f, lam_f, dN_t, vols_t, Fginv_t, 0,
+            0, p_node_d, J_cache_d, R_all_t, ok_all_t)
+        # vol_mode = 0, tallinen_invertible
         residual_tet_gpu[blocks, threads](
-            elems_t, u_mat_t, mu_f, lam_f, dN_t, vols_t, Fginv_t, 1, R_all_t, ok_all_t)
+            elems_t, u_mat_t, mu_f, lam_f, dN_t, vols_t, Fginv_t, 1,
+            0, p_node_d, J_cache_d, R_all_t, ok_all_t)
         scatter_tet_gpu[blocks, threads](R_all_t, dofs_t, R_g_t)
+
+        # vol_mode = 1 (Bonet–Burton) — exercise pass-1 + pass-2 with real
+        # buffers. Both material-model paths.
+        p_num_t   = cp.zeros(n_nodes, dtype=cp.float64)
+        J_cache_t = cp.zeros(n_elems, dtype=cp.float64)
+        p_node_t  = cp.zeros(n_nodes, dtype=cp.float64)
+        for model_int in (0, 1):
+            p_num_t[:] = 0.0
+            nodal_pressure_tet_gpu[blocks, threads](
+                elems_t, u_mat_t, mu_f, lam_f, dN_t, vols_t, Fginv_t, model_int,
+                J_cache_t, p_num_t, ok_all_t)
+            residual_tet_gpu[blocks, threads](
+                elems_t, u_mat_t, mu_f, lam_f, dN_t, vols_t, Fginv_t, model_int,
+                1, p_node_t, J_cache_t, R_all_t, ok_all_t)
 
         # --- Warm-up pial_contact_kernel: 1 face, 1 pial node, identity allowed ---
         pial_idx_c   = cp.zeros(1, dtype=cp.int32)
