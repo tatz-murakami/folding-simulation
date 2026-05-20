@@ -163,6 +163,35 @@ def _run_one(args_tuple):
 
 
 # ---------------------------------------------------------------------------
+# Multi-GPU worker — one persistent subprocess pinned to one GPU.
+# ---------------------------------------------------------------------------
+
+def _gpu_worker_loop(gpu_id, work_items):
+    """Process every (template_path, out_dir, params) on one fixed GPU.
+
+    CUDA_VISIBLE_DEVICES is set BEFORE any CUDA-aware import (CuPy /
+    Numba CUDA) so the worker's CUDA context binds to the chosen
+    physical GPU. Each ``_run_one`` call then does its own lazy
+    imports of cupy/numba inside this same process — they re-use the
+    pinned context.
+
+    Each completed template prints a line so progress is visible
+    across processes; results are written to disk by ``_run_one``
+    itself (no return-channel needed).
+    """
+    import os as _os
+    _os.environ['CUDA_VISIBLE_DEVICES'] = str(gpu_id)
+
+    from pathlib import Path as _Path
+    for item in work_items:
+        tpl, ok, msg, wall = _run_one(item)
+        tag = 'OK' if ok else 'FAIL'
+        # Single line per result, prefixed by physical GPU id.
+        print(f'[gpu{gpu_id}] {tag} ({wall:6.1f}s)  {_Path(tpl).name}  '
+              f'— {msg.splitlines()[0]}', flush=True)
+
+
+# ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
@@ -217,7 +246,14 @@ def main():
     p.add_argument('--output', default='output/protomap_batch',
                    help='root output directory (default: output/protomap_batch)')
     p.add_argument('--workers', type=int, default=2,
-                   help='parallel processes (default: 2; 1 = sequential)')
+                   help='parallel processes (default: 2; 1 = sequential). '
+                        'Ignored when --gpus is set (workers = number of GPUs).')
+    p.add_argument('--gpus', default='',
+                   help='comma-separated GPU ids to spread workers across, e.g. '
+                        "'0,1,2,4'. One worker process per GPU, pinned via "
+                        'CUDA_VISIBLE_DEVICES; templates are round-robin '
+                        'partitioned across GPUs. Empty (default) = single-GPU '
+                        'mode using --workers.')
     p.add_argument('--skip-existing', action='store_true',
                    help='skip a template if its checkpoint.npz already exists')
 
@@ -278,6 +314,42 @@ def main():
         return
 
     params = _build_params(args)
+
+    # Multi-GPU branch: one persistent worker per GPU, round-robin
+    # partition of templates. Pinning uses CUDA_VISIBLE_DEVICES, set
+    # inside each worker before any CUDA import.
+    if args.gpus.strip():
+        gpu_ids = [int(s) for s in args.gpus.split(',') if s.strip()]
+        n_gpus  = len(gpu_ids)
+        # Round-robin: gpu_ids[0] gets templates[0::n], gpu_ids[1] gets
+        # templates[1::n], etc. Each chunk runs sequentially on its GPU.
+        chunks = [
+            [(t, str(out_root), params) for t in templates[i::n_gpus]]
+            for i in range(n_gpus)
+        ]
+        print(f'Batch: {len(templates)} template(s) across GPUs {gpu_ids} '
+              f'(round-robin, {[len(c) for c in chunks]} per GPU).')
+        print(f'Output root: {out_root}')
+        print(f'g_max={args.g_max}, dg={args.dg}, mesh_size={args.mesh_size}')
+        print()
+
+        ctx = mp.get_context('spawn')
+        procs = []
+        for gpu_id, chunk in zip(gpu_ids, chunks):
+            if not chunk:
+                continue
+            p = ctx.Process(target=_gpu_worker_loop, args=(gpu_id, chunk))
+            p.start()
+            procs.append(p)
+        for p in procs:
+            p.join()
+        # Non-zero exit if any worker died abnormally.
+        bad = [p for p in procs if p.exitcode != 0]
+        if bad:
+            print(f'\n{len(bad)} worker(s) exited non-zero.', file=sys.stderr)
+            sys.exit(1)
+        print('\nAll GPUs done.')
+        return
 
     print(f'Batch: {len(templates)} template(s), {args.workers} worker(s).')
     print(f'Output root: {out_root}')
