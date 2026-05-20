@@ -250,10 +250,17 @@ def main():
                         'Ignored when --gpus is set (workers = number of GPUs).')
     p.add_argument('--gpus', default='',
                    help='comma-separated GPU ids to spread workers across, e.g. '
-                        "'0,1,2,4'. One worker process per GPU, pinned via "
-                        'CUDA_VISIBLE_DEVICES; templates are round-robin '
-                        'partitioned across GPUs. Empty (default) = single-GPU '
-                        'mode using --workers.')
+                        "'0,1,2,4'. One worker process per id (so duplicates "
+                        "are allowed: '0,0,1,1' = 2 workers each on GPU 0 and "
+                        '1). Each worker pinned via CUDA_VISIBLE_DEVICES; '
+                        'templates are round-robin partitioned across workers. '
+                        'Empty (default) = single-GPU mode using --workers.')
+    p.add_argument('--workers-per-gpu', type=int, default=1,
+                   help='convenience multiplier — replicate each id in --gpus '
+                        'this many times. e.g. --gpus 0,1,2,4 --workers-per-gpu 2 '
+                        'is the same as --gpus 0,0,1,1,2,2,4,4. Use to share each '
+                        'GPU between multiple processes via CUDA time-slicing '
+                        '(memory adds up; check your GPU has the budget).')
     p.add_argument('--skip-existing', action='store_true',
                    help='skip a template if its checkpoint.npz already exists')
 
@@ -320,15 +327,22 @@ def main():
     # inside each worker before any CUDA import.
     if args.gpus.strip():
         gpu_ids = [int(s) for s in args.gpus.split(',') if s.strip()]
-        n_gpus  = len(gpu_ids)
-        # Round-robin: gpu_ids[0] gets templates[0::n], gpu_ids[1] gets
-        # templates[1::n], etc. Each chunk runs sequentially on its GPU.
+        # Replicate each id N times for --workers-per-gpu N. After this,
+        # one entry == one worker process; multiple entries with the same
+        # value means that GPU runs that many concurrent processes.
+        if args.workers_per_gpu > 1:
+            gpu_ids = [g for g in gpu_ids for _ in range(args.workers_per_gpu)]
+        n_workers = len(gpu_ids)
+        unique_gpus = sorted(set(gpu_ids))
+        # Round-robin: worker i gets templates[i::n_workers].
         chunks = [
-            [(t, str(out_root), params) for t in templates[i::n_gpus]]
-            for i in range(n_gpus)
+            [(t, str(out_root), params) for t in templates[i::n_workers]]
+            for i in range(n_workers)
         ]
-        print(f'Batch: {len(templates)} template(s) across GPUs {gpu_ids} '
-              f'(round-robin, {[len(c) for c in chunks]} per GPU).')
+        per_gpu = {g: gpu_ids.count(g) for g in unique_gpus}
+        print(f'Batch: {len(templates)} template(s) across {n_workers} workers '
+              f'on GPUs {unique_gpus} ({per_gpu} workers per GPU; '
+              f'{[len(c) for c in chunks]} templates per worker).')
         print(f'Output root: {out_root}')
         print(f'g_max={args.g_max}, dg={args.dg}, mesh_size={args.mesh_size}')
         print()
