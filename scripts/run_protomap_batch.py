@@ -72,7 +72,7 @@ def _run_one(args_tuple):
         )
         n_elems = len(tets)
 
-        # ---- Growth field (sigmoid × density × cortex_mask × protomap) -----
+        # ---- Growth field (sigmoid × density × protomap) -------------------
         centroids = nodes[tets].mean(axis=1)
         r_cent    = np.linalg.norm(centroids, axis=1)
         y_depth   = params['R'] - r_cent
@@ -83,7 +83,7 @@ def _run_one(args_tuple):
             sigmoid_shape = 1.0 / (1.0 + np.exp(
                 params['SIGMOID_SHARPNESS'] * (y_depth / params['T'] - 1.0)))
         density_factor = (params['R'] / np.clip(r_cent, 1e-12, None)) ** 2
-        g_shape = sigmoid_shape * density_factor * cortex_mask.astype(float)
+        g_shape = sigmoid_shape * density_factor
         g_shape = g_shape / g_shape.max()
 
         # Protomap modulation
