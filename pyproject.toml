@@ -30,6 +30,7 @@ dev = [
 ]
 viz = [
     "napari[all]",
+    "napari-animation",
     "tqdm",
 ]
 
