@@ -24,8 +24,7 @@ Two distinct events that can look the same in a 3D render:
      literally folded inside out.
 
 Usage:
-    ~/src/folding_simulation/.venv/bin/python scripts/diag_intersections.py \
-        notebooks/checkpoint_phase2_g25000.npz
+    uv run scripts/diag_intersections.py path/to/checkpoint.npz
 """
 
 from __future__ import annotations

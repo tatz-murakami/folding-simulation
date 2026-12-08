@@ -1,5 +1,5 @@
 """
-Smoke tests for the Phase 2 spherical-shell mesh generator.
+Smoke tests for the 3D spherical-shell mesh generator.
 
 A single coarse mesh is built once and reused across tests via a session
 fixture — Gmsh initialisation dominates the runtime.

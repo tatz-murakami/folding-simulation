@@ -1,8 +1,8 @@
 """
 Growth kinematics: construction of the growth tensor F_g.
 
-Phase 1-2 (Tallinen reproduction)
-----------------------------------
+Tangential growth (Tallinen 2014)
+---------------------------------
 Uniform tangential growth: the cortex expands by factor g in the directions
 tangential to the cortical surface.
 
@@ -20,12 +20,11 @@ tangential to the cortical surface.
     generates artificial stress and suppresses buckling. The plane-strain form
     sets F_g_zz = 1, so F_e_zz = 1 (no spurious z-stress).
 
-Phase 3 (URG model) — future extension
----------------------------------------
-Replace scalar g with a spatially varying field g(x, t) derived from:
-    sigma(x, t) = sigma0(x) / Js(x, t)
-    dg/dt (x, t) = k * sigma(x, t)
-where Js is the local surface area Jacobian.
+Spatially varying growth factor (EVE model)
+-------------------------------------------
+`growth_factor_field` turns the global load level G, the depth sigmoid σ
+and an optional fibre-density field ρ into a per-element growth factor
+with the volumetric law g = 1 + σ·(√(1 + (G² − 1)·ρ) − 1).
 """
 
 import numpy as np
@@ -198,3 +197,43 @@ def growth_tensor_uniform_batch(
         tangential = I[None] - nn
 
     return I[None] + dg * tangential
+
+
+def growth_factor_field(
+    g_target: float,
+    shape: np.ndarray,
+    density_shape: np.ndarray | None = None,
+    plane_strain: bool = False,
+) -> np.ndarray:
+    """Per-element growth factor g_e at load level `g_target` (= G).
+
+    shape         : σ_e — depth gating (Tallinen 2014 Eq. 2 sigmoid; 1 at
+                    the pial surface, → 0 in white matter).
+    density_shape : ρ_e — relative radial-fibre density (protomap ×
+                    geometric fanning). ``None`` means ρ ≡ 1.
+
+    Volumetric (equivolume) growth law:
+
+        h_e = (1 + (Gⁿ − 1) · ρ_e)^(1/n)
+        g_e = 1 + σ_e · (h_e − 1)
+
+    with n = 2 for 3D transversely-isotropic tangential growth
+    (det F_g = g²) and n = 1 for plane-strain growth (det F_g = g).
+    The *stress-free volume added* by fully-cortical tissue (σ = 1),
+    V_ref · (hⁿ − 1) = V_ref · (Gⁿ − 1) · ρ, is proportional to the fibre
+    density ρ at every load level.
+
+    The depth sigmoid σ is left exactly as in Tallinen Eq. 2: for ρ ≡ 1
+    (or ``density_shape=None``) this returns 1 + (G − 1) · σ. For n = 1
+    it reduces to 1 + (G − 1) · σ · ρ.
+
+    ρ is not in Tallinen 2014; see CLAUDE.md "Known Deviations".
+    """
+    shape = np.asarray(shape, dtype=np.float64)
+    if density_shape is None:
+        # ρ ≡ 1 → Tallinen Eq. 2.
+        return 1.0 + (g_target - 1.0) * shape
+    rho = np.asarray(density_shape, dtype=np.float64)
+    n = 1.0 if plane_strain else 2.0
+    h = (1.0 + (g_target ** n - 1.0) * rho) ** (1.0 / n)
+    return 1.0 + shape * (h - 1.0)

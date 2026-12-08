@@ -3,16 +3,16 @@ Self-contact for cortical folding (Tallinen 2014).
 
 Two regimes:
 
-2D plane-strain rect domain (Phase 1)
--------------------------------------
+2D plane-strain rect domain
+---------------------------
 Tallinen's 2D Materials and Methods:
     "Self-contact of the sulcus is accounted for by preventing the surface
      crossing the vertical line that defines the boundary."
     E_c = 4Ka²(h − d)² / h   when d < h = a/3
 `contact_penalty_force` applies this as a per-iter force on pial x-DOFs.
 
-3D spherical / ellipsoidal shell (Phase 2)
-------------------------------------------
+3D spherical / ellipsoidal shell
+--------------------------------
 Tallinen's 3D Materials and Methods, p. 12671:
     "Self-contact of the surface is implemented by preventing nodes
      penetrating element faces at the surface. If a separation d between a

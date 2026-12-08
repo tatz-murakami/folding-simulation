@@ -85,6 +85,9 @@ def _run_one(args_tuple):
         density_factor = (params['R'] / np.clip(r_cent, 1e-12, None)) ** 2
         g_shape = sigmoid_shape * density_factor
         g_shape = g_shape / g_shape.max()
+        # Relative fibre density ρ, kept separate from the sigmoid for the
+        # volumetric growth law; sigmoid_shape * rho_shape == g_shape.
+        rho_shape = density_factor / (sigmoid_shape * density_factor).max()
 
         # Protomap modulation
         from folding_simulation.protomap import protomap_from_png
@@ -97,7 +100,9 @@ def _run_one(args_tuple):
             g_white=params['PROTOMAP_G_WHITE'],
         )
         g_shape = g_shape * (proto_g / params['PROTOMAP_G_BLACK'])
-        g_shape = g_shape / g_shape.max()
+        _c_proto = g_shape.max()
+        g_shape = g_shape / _c_proto
+        rho_shape = rho_shape * (proto_g / params['PROTOMAP_G_BLACK']) / _c_proto
 
         # ---- Material fields ------------------------------------------------
         _, lam = lame_from_bulk(params['MU'], params['K_3D'])
@@ -122,7 +127,10 @@ def _run_one(args_tuple):
             mesh_spacing=params['MESH_SIZE'],
             K_bulk=params['K_3D'],
             elem_normals=elem_normals,
-            g_field_shape=g_shape,
+            # Volumetric growth law: depth sigmoid σ and fibre density ρ
+            # are passed separately (added volume ∝ ρ).
+            g_field_shape=sigmoid_shape,
+            g_density_shape=rho_shape,
             g_perturb=params['G_PERTURB'],
             g_perturb_seed=params['SEED'],
             plane_strain_growth=False,

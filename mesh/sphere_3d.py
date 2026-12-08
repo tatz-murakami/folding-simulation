@@ -1,11 +1,11 @@
 """
-3D thick spherical shell mesh (Tallinen 2014, Phase 2).
+3D thick spherical shell mesh (Tallinen 2014).
 
 Generates an irregular tetrahedral mesh of the shell
     R/2 <= |x| <= R
 using Gmsh's OpenCASCADE kernel (outer sphere minus inner sphere).
 
-Returns the same kind of 8-tuple that the Phase 1 mesh helpers do, in the
+Returns the same kind of 8-tuple that the 2D mesh helpers do, in the
 exact form that `Simulation(...)` expects:
 
     nodes (N, 3) float64 — reference coordinates
@@ -58,9 +58,9 @@ def generate(
     try:
         gmsh.option.setNumber("General.Terminal", 0)
         # Use the Gmsh 4.x option names. `CharacteristicLength*` were aliases
-        # in early 4.x and may be silently dead in later releases — that's why
-        # changing `mesh_size` / `mesh_size_factor_inner` previously had no
-        # effect on the generated mesh.
+        # in early 4.x and may be silently dead in later releases, where
+        # `mesh_size` / `mesh_size_factor_inner` would have no effect on
+        # the generated mesh.
         gmsh.option.setNumber("Mesh.MeshSizeMin", mesh_size * 0.5)
         gmsh.option.setNumber("Mesh.MeshSizeMax", mesh_size * mesh_size_factor_inner)
         # Disable the competing mesh-size sources so the Threshold size field

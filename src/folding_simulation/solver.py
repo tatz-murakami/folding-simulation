@@ -25,6 +25,7 @@ from .fem import (assemble, assemble_residual, assemble_residual_cst,
                   min_jacobian, precompute_mesh_data, precompute_mesh_data_cst,
                   precompute_growth_inv, make_cst_buffers,
                   compute_strain_energy_cst)
+from .growth import growth_factor_field
 from .contact import (
     contact_penalty_force, apply_lateral_contact_projection,
     pial_contact_force_3d, precompute_ref_allowed_pairs, precompute_ref_side,
@@ -1401,6 +1402,7 @@ class Simulation:
         g_perturb: float = 0.0,
         g_perturb_seed: int = 0,
         plane_strain_growth: bool = True,
+        g_density_shape: np.ndarray | None = None,
     ):
         self.elements = elements
         self.cortex_mask = cortex_mask
@@ -1530,6 +1532,25 @@ class Simulation:
                 # Symmetric Tallinen penalty path — no ref_side needed.
                 self.contact_ref_side = None
 
+        # Volumetric growth law (see growth.growth_factor_field).
+        # g_field_shape alone: g = 1 + (G − 1)·g_field_shape (Tallinen Eq. 2).
+        # With g_density_shape: g_field_shape carries the depth sigmoid σ
+        # only and g_density_shape the relative fibre density ρ, entering
+        # so that the stress-free volume added is ∝ ρ.
+        if g_density_shape is not None:
+            if g_field_shape is None:
+                raise ValueError("g_density_shape requires g_field_shape.")
+            g_density_shape = np.asarray(g_density_shape, dtype=np.float64)
+            if g_density_shape.shape != np.shape(g_field_shape):
+                raise ValueError(
+                    f"g_density_shape shape {g_density_shape.shape} != "
+                    f"g_field_shape shape {np.shape(g_field_shape)}.")
+            if not np.all(np.isfinite(g_density_shape)) or g_density_shape.min() < 0.0:
+                raise ValueError("g_density_shape must be finite and non-negative.")
+        self.g_density_shape = g_density_shape
+        if g_density_shape is not None:
+            print("  volumetric growth law with g_density_shape")
+
         # g-field shape with optional random perturbation (Tallinen: noise in g field)
         self.g_shape = g_field_shape
         if g_perturb > 0.0 and self.g_shape is not None:
@@ -1592,6 +1613,8 @@ class Simulation:
             plane_strain_growth=self.plane_strain_growth,
             # Optional arrays — empty sentinel for None
             g_shape=self.g_shape if self.g_shape is not None else np.array([]),
+            g_density_shape=(self.g_density_shape if self.g_density_shape is not None
+                             else np.array([])),
             pial_node_idx=self.pial_node_idx if self.pial_node_idx is not None else np.array([], dtype=np.int64),
             pial_faces=self.pial_faces if self.pial_faces is not None else np.zeros((0, 3), dtype=np.int64),
             contact_mode=self.contact_mode,
@@ -1613,6 +1636,10 @@ class Simulation:
         all stored in the .npz."""
         data = np.load(path, allow_pickle=False)
         g_shape_saved = data['g_shape']
+        # Checkpoints without g_density_shape: g_shape is the full profile
+        # and g = 1 + (G − 1)·g_shape.
+        g_density_saved = (data['g_density_shape'] if 'g_density_shape' in data.files
+                           else np.array([]))
         pial_idx_saved = data['pial_node_idx']
         pial_faces_saved = data['pial_faces'] if 'pial_faces' in data.files else np.zeros((0, 3), dtype=np.int64)
         r_excl_saved = float(data['contact_r_excl']) if 'contact_r_excl' in data.files else -1.0
@@ -1651,6 +1678,7 @@ class Simulation:
             contact_right_wall=bool(data['contact_right_wall']),
             plane_strain_growth=bool(data['plane_strain_growth']) if 'plane_strain_growth' in data.files else True,
             g_perturb=0.0,   # perturbation already baked into g_shape_saved
+            g_density_shape=g_density_saved if g_density_saved.size > 0 else None,
         )
         sim.u = data['u'].copy()
         sim.g_current = float(data['g_current'])
@@ -1755,7 +1783,9 @@ class Simulation:
 
                     # Build per-element g_field
                     if self.g_shape is not None:
-                        g_field = 1.0 + (g_target - 1.0) * self.g_shape
+                        g_field = growth_factor_field(
+                            g_target, self.g_shape, self.g_density_shape,
+                            plane_strain=self.plane_strain_growth)
                     else:
                         g_field = np.ones(len(self.elements))
                         g_field[self.cortex_mask] = g_target

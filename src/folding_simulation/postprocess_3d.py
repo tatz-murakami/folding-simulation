@@ -1,5 +1,5 @@
 """
-3D post-processing helpers for the Phase 2 spherical-shell simulation.
+3D post-processing helpers for the 3D spherical-shell simulation.
 
 Pure NumPy surface extraction — no napari import here. Visualisation is
 done directly in the notebook so the rendering details stay visible to

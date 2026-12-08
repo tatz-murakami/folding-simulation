@@ -1,7 +1,7 @@
 [project]
 name = "folding-simulation"
 version = "0.1.0"
-description = "Cortical folding simulation reproducing Tallinen et al. (2014) with URG model extension"
+description = "Cortical folding simulation reproducing Tallinen et al. (2014) with the EVE model extension"
 requires-python = ">=3.10"
 dependencies = [
     "numpy",

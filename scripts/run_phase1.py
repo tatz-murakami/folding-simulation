@@ -1,5 +1,5 @@
 """
-Phase 1 simulation: 2D annular bilayer buckling.
+2D annular bilayer buckling simulation.
 
 Reproduces the core physics of Tallinen et al. (2014) in a simplified 2D
 annular geometry. The cortex (outer ring) grows tangentially while the core
@@ -85,7 +85,7 @@ def analytical_fold_wavelength(t, mu_c, mu_s):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Phase 1: 2D annular bilayer folding")
+    parser = argparse.ArgumentParser(description="2D annular bilayer folding")
     parser.add_argument("--g-max",  type=float, default=G_MAX,   help="Max growth factor")
     parser.add_argument("--steps",  type=int,   default=N_STEPS, help="Number of load steps")
     parser.add_argument("--output", type=str,   default="output/phase1", help="Output directory")
